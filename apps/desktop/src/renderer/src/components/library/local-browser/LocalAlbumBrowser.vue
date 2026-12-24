@@ -3,7 +3,7 @@ import { useCorrections } from '../../../manual-corrections.js'
 const corrections = useCorrections()
 import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { LocalRootView } from '@music-bridge/contracts'
-import { foldAlbumsIntoWorks, type FoldedAlbumEditionRef } from '../../../../../../../../packages/bridge-core/src/governance/work-folding.js'
+import { foldAlbumsIntoWorks, refreshFoldedAlbumsResult, type FoldedAlbumEditionRef } from '../../../../../../../../packages/bridge-core/src/governance/work-folding.js'
 import type { LocalAlbumArtworkWindow, LocalAlbumBrowserSnapshot, LocalAlbumFilter, LocalAlbumSummary } from '../../../composables/application/local-library-browser/types.js'
 import { LOCAL_ALBUM_STATUSES } from '../../../composables/application/local-library-browser/types.js'
 import { appearanceKey } from '../../../appearance.js'
@@ -83,12 +83,50 @@ function matchesQuickFilter(album: LocalAlbumSummary, mode: QuickAlbumViewFilter
   if (mode === 'wav') return formats !== undefined ? formats.includes('wav') : /(?:^|[^a-z0-9])wav(?:e)?(?:$|[^a-z0-9])/u.test(hay)
   return true
 }
-const foldedLookup = computed(() => foldAlbumsIntoWorks(props.state.items, {
-  ...(corrections ? { manualGroups:corrections.groups.value } : {}),
-  foldMultiEditions: true,
-  includeWholeDiscBackups: false,
-  includeEmptyAlbums: false,
-}))
+let lastFoldCache: {
+  items: readonly LocalAlbumSummary[]
+  manualGroups: ReadonlyMap<string, string> | undefined
+  result: ReturnType<typeof foldAlbumsIntoWorks<LocalAlbumSummary>>
+} | null = null
+function sameAlbumFoldStructure(previous: readonly LocalAlbumSummary[], next: readonly LocalAlbumSummary[]): boolean {
+  if (previous.length !== next.length) return false
+  for (let i = 0; i < previous.length; i += 1) {
+    const a = previous[i]!
+    const b = next[i]!
+    if (a === b) continue
+    if (
+      a.id !== b.id
+      || a.rootId !== b.rootId
+      || a.revision !== b.revision
+      || a.title !== b.title
+      || a.trackCount !== b.trackCount
+      || a.masterKind !== b.masterKind
+      || a.versionLabel !== b.versionLabel
+    ) {
+      return false
+    }
+  }
+  return true
+}
+const foldedLookup = computed(() => {
+  const items = props.state.items
+  const manualGroups = corrections?.groups.value
+  // 封面观察回填（flushArtworkCounts）只更新单张封面的 artworkState/statuses，成员与修订均未变化；
+  // 复用既有折叠结构并原位更新对象引用，避免 1.3 万张专辑重复全量多版本折叠阻塞渲染线程。
+  if (lastFoldCache && lastFoldCache.manualGroups === manualGroups && sameAlbumFoldStructure(lastFoldCache.items, items)) {
+    const result = refreshFoldedAlbumsResult(lastFoldCache.result, items)
+    lastFoldCache = { items, manualGroups, result }
+    return result
+  }
+  const result = foldAlbumsIntoWorks(items, {
+    ...(manualGroups ? { manualGroups } : {}),
+    foldMultiEditions: true,
+    includeWholeDiscBackups: false,
+    includeEmptyAlbums: false,
+  })
+  lastFoldCache = { items, manualGroups, result }
+  return result
+})
 const foldingActive = computed(() => foldEditions.value && props.state.filter === 'all' && !props.state.query.trim() && quickFilter.value !== 'whole-disc')
 const foldedHiddenCount = computed(() =>
   foldedLookup.value.stats.foldedMultiEditionCards + foldedLookup.value.stats.foldedWholeDiscBackupCount + foldedLookup.value.stats.hiddenEmptyCount,

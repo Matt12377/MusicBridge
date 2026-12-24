@@ -1,13 +1,152 @@
 import path from 'node:path'
+import type { LibraryGovernanceIngestRecognitionResult } from '@music-bridge/contracts'
 import type { CoreSupervisor } from '../core-supervisor.js'
 import type { IngestPorts } from './service.js'
 import { simplify } from '../../shared/ingest-simplify.js'
 import { MultiSourceLyricsResolver } from '../../../../../packages/bridge-core/src/governance/multi-source-lyrics.js'
+import { defaultProxyAwareFetch } from '../../../../../packages/bridge-core/src/governance/proxy-fetch.js'
 import { key, requireGate } from './rules.js'
 import { coverHealth } from './album.js'
 import { ingestCategories } from '../../shared/ingest.js'
 import { MOUNT, LIBRARY } from './storage.js'
 import { offerIngestOrder, validAlbumPath } from '../../../../../packages/bridge-core/src/collection/ingest-priority.js'
+
+const MAX_RECOGNITION_PREVIEW_BYTES = 512 * 1024
+const MAX_RECOGNITION_PREVIEW_REDIRECTS = 3
+
+function isAllowedRecognitionArtworkUrl(raw: string): URL | null {
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) return null
+    const host = url.hostname.toLowerCase()
+    if (
+      host === 'coverartarchive.org'
+      || host.endsWith('.coverartarchive.org')
+      || host === 'archive.org'
+      || host.endsWith('.archive.org')
+      || host === 'i.discogs.com'
+      || host === 'mzstatic.com'
+      || host.endsWith('.mzstatic.com')
+      || host === 'music.126.net'
+      || host.endsWith('.music.126.net')
+      || host === 'dzcdn.net'
+      || host.endsWith('.dzcdn.net')
+    ) {
+      return url
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function detectSafeImageMime(buf: Buffer): 'image/jpeg' | 'image/png' | 'image/webp' | null {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
+  if (
+    buf.length >= 8
+    && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) return 'image/png'
+  if (
+    buf.length >= 12
+    && buf.subarray(0, 4).toString('ascii') === 'RIFF'
+    && buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) return 'image/webp'
+  return null
+}
+
+/** 主进程受限代取候选缩略图并转为 data: URI，保持 Renderer 严格 CSP 不放宽。 */
+export async function fetchRecognitionArtworkDataUrl(
+  href: string,
+  fetchImpl: typeof fetch = defaultProxyAwareFetch,
+): Promise<string | undefined> {
+  if (/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/u.test(href)) return href
+  let current = isAllowedRecognitionArtworkUrl(href)
+  if (!current) return undefined
+
+  for (let hop = 0; hop <= MAX_RECOGNITION_PREVIEW_REDIRECTS; hop += 1) {
+    const response = await fetchImpl(current.toString(), {
+      signal: AbortSignal.timeout(3_500),
+      redirect: 'manual',
+      headers: { Accept: 'image/jpeg,image/png,image/webp,*/*;q=0.5' },
+    }).catch(() => undefined)
+    if (!response) return undefined
+    if (response.status >= 300 && response.status < 400) {
+      const loc = response.headers.get('location')
+      await response.body?.cancel().catch(() => undefined)
+      if (!loc || hop === MAX_RECOGNITION_PREVIEW_REDIRECTS) return undefined
+      let resolved: string
+      try {
+        resolved = new URL(loc, current).toString()
+      } catch {
+        return undefined
+      }
+      current = isAllowedRecognitionArtworkUrl(resolved)
+      if (!current) return undefined
+      continue
+    }
+    if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => undefined)
+      return undefined
+    }
+    const cl = Number(response.headers.get('content-length'))
+    if (Number.isFinite(cl) && cl > MAX_RECOGNITION_PREVIEW_BYTES) {
+      await response.body.cancel().catch(() => undefined)
+      return undefined
+    }
+    const reader = response.body.getReader()
+    try {
+      const parts: Buffer[] = []
+      let total = 0
+      while (true) {
+        const chunk = await reader.read()
+        if (chunk.done) break
+        total += chunk.value.length
+        if (total > MAX_RECOGNITION_PREVIEW_BYTES) return undefined
+        parts.push(Buffer.from(chunk.value))
+      }
+      const bytes = Buffer.concat(parts)
+      const mime = detectSafeImageMime(bytes)
+      if (!mime) return undefined
+      return `data:${mime};base64,${bytes.toString('base64')}`
+    } finally {
+      await reader.cancel().catch(() => undefined)
+    }
+  }
+  return undefined
+}
+
+export async function hydrateIngestRecognitionArtwork(
+  result: LibraryGovernanceIngestRecognitionResult,
+  fetchImpl: typeof fetch = defaultProxyAwareFetch,
+): Promise<LibraryGovernanceIngestRecognitionResult> {
+  if (!result.candidates.length && !result.selected?.artworkUrl) return result
+  const previewMap = new Map<string, string | undefined>()
+  const topCandidates = result.candidates.slice(0, 4)
+  await Promise.all(
+    topCandidates.map(async (cand) => {
+      if (!cand.artworkUrl) return
+      const keyStr = `${cand.source}:${cand.externalReleaseId}`
+      const dataUrl = await fetchRecognitionArtworkDataUrl(cand.artworkUrl, fetchImpl).catch(() => undefined)
+      previewMap.set(keyStr, dataUrl)
+    }),
+  )
+  const rewriteCandidate = <T extends LibraryGovernanceIngestRecognitionResult['candidates'][number]>(cand: T): T => {
+    const keyStr = `${cand.source}:${cand.externalReleaseId}`
+    const dataUrl = previewMap.get(keyStr)
+    if (dataUrl) return { ...cand, artworkUrl: dataUrl }
+    if (!cand.artworkUrl) return cand
+    const { artworkUrl: _dropped, ...rest } = cand
+    return rest as T
+  }
+  const nextCandidates = result.candidates.map(rewriteCandidate)
+  const nextSelected = result.selected ? rewriteCandidate(result.selected) : undefined
+  return {
+    ...result,
+    candidates: nextCandidates,
+    ...(nextSelected ? { selected: nextSelected } : {}),
+  }
+}
 
 function near(a:string,b:string):boolean {
   if (a===b || Math.min(a.length,b.length)<3 || Math.abs(a.length-b.length)>1)return false
@@ -98,6 +237,10 @@ export function desktopIngestPorts(core:Pick<CoreSupervisor,'request'>,directory
         const bytes=await fetchCover(c.imageUrl).catch(()=>undefined)
         if(bytes)return bytes
       }
+    },
+    async recognize(payload){
+      const raw = await core.request('libraryGovernance.recognizeIngestDraft', payload)
+      return await hydrateIngestRecognitionArtwork(raw, defaultProxyAwareFetch)
     },
   }
 }

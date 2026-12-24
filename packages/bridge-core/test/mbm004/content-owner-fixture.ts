@@ -86,11 +86,20 @@ export async function ownerFixture(t: TestContext) {
   const edition = repository.localCatalog.createEdition({ commandId: randomUUID(), title: '真实夹具发行', edition: '自有扫描原件' });
   repository.localCatalog.linkEditionTrack({ commandId: randomUUID(), editionId: edition.id, trackId: local.id, disc: 1, trackNumber: 1, sequence: 1 });
   const catalog = createMobileOwnerService({ collection: repository, datasetId, ownerEpoch, assertCurrent });
+  const contentCatalog = {
+    dispatch: catalog.dispatch,
+    catalogRevision: catalog.catalogRevision,
+    resolveRecentDirectoryAlbums: async (
+      entries: Parameters<typeof catalog.resolveRecentDirectoryAlbums>[0],
+      expectedRevision: string,
+      limit: number,
+    ) => catalog.resolveRecentDirectoryAlbums(entries, expectedRevision, limit),
+  };
   const identity = createHash('sha256').update(JSON.stringify([datasetId, asset.id, asset.fileRevision, local.selectionRevision, local.segment])).digest('hex');
   const selection: MobileTrackSelection = { source: 'local', trackId: `lt:${datasetId}:${local.id}:${edition.id}`,
     versionId: `lv:${identity}`, contentRevision: `lc:${identity}` };
   service = createMobileContentOwnerService({ collection: repository, datasetId, ownerEpoch,
-    catalog, limits: contentLimits, assertCurrent, now: () => millis });
+    catalog: contentCatalog, limits: contentLimits, assertCurrent, now: () => millis });
   const scope: MobileContentScope = { serverId, datasetId, ownerEpoch, deviceId: 'device.1', deviceEpoch: 1,
     accessGeneration: 1, accountDomain: 'local:' + datasetId, providerEpoch: null };
   async function dispatch(request: MobileContentOwnerRequest): Promise<MobileContentOwnerResult> {
@@ -113,7 +122,7 @@ export async function ownerFixture(t: TestContext) {
     advance(ms: number) { millis += ms; },
     async restart(initializeOwner = true) {
       assert.ok(service); await service.close();
-      service = createMobileContentOwnerService({ collection: repository, datasetId, ownerEpoch, catalog,
+      service = createMobileContentOwnerService({ collection: repository, datasetId, ownerEpoch, catalog: contentCatalog,
         limits: contentLimits, assertCurrent, now: () => millis });
       if (initializeOwner) await initialize(); return service;
     } };

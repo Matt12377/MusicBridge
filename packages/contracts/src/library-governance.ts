@@ -110,6 +110,8 @@ export interface LibraryGovernanceHealthReport {
   governedOverlayCount: number;
   durationResolvedCount: number;
   durationMissingCount: number;
+  /** 已尝试扫头但未读到有效时长（如流损坏、容器索引异常或不支持封装）的曲目数，单独呈报避免误报 100% 已就绪。 */
+  durationUnresolvedCount?: number;
   artworkTotalBindings: number;
   artworkMissingCount: number;
   artworkLowResCount: number;
@@ -130,9 +132,28 @@ export interface LibraryGovernanceHealthReport {
   sacdIsoMastersTotal?: number;
   sacdIsoLinkedDsfCount?: number;
   sacdIsoPendingExtractCount?: number;
+  /** 已隔离/手动隐藏曲目总数（封存可核验，绝不计入丢失或待治理目标）。 */
+  suppressedTracksCount?: number;
+  /** 当前「受控源文件写入」全局开关是否已启用（供分轨/虚拟 CUE 弹窗前置提示）。 */
+  sourceWriteEnabled?: boolean;
+  recognitionSummary?: {
+    exactEdition: number;
+    releaseGroup: number;
+    localCurated: number;
+    conflictPending: number;
+    unmatched: number;
+    independentLocal: number;
+    retryPending: number;
+    /** 当前在用目录的有效核验计数（与历史审计分离，避免全部隐藏的旧单元抬高当前覆盖率）。 */
+    activeCheckedTotal?: number;
+    activeExactEdition?: number;
+    activeConflictPending?: number;
+    archivedOrHiddenCount?: number;
+  };
   rejectedFilesCount: number;
   rejectedByReason: Readonly<Record<string, number>>;
   durationJob: LibraryGovernanceDurationJobStatus;
+  releaseRecognitionJob?: LibraryGovernanceReleaseRecognitionJobStatus;
   artworkBatchJob?: LibraryGovernanceArtworkBatchJobStatus;
   lyricsBatchJob?: LibraryGovernanceLyricsBatchJobStatus;
   genreEnrichJob?: LibraryGovernanceOnlineGenreEnrichJobStatus;
@@ -516,6 +537,14 @@ export const LIBRARY_GOVERNANCE_COMMANDS = [
   'libraryGovernance.startSacdExtract',
   'libraryGovernance.stopSacdExtract',
   'libraryGovernance.getSacdExtractStatus',
+  'libraryGovernance.getRecognitionConfig',
+  'libraryGovernance.setRecognitionConfig',
+  'libraryGovernance.listReleaseRecognitions',
+  'libraryGovernance.startReleaseRecognition',
+  'libraryGovernance.stopReleaseRecognition',
+  'libraryGovernance.getReleaseRecognitionStatus',
+  'libraryGovernance.resolveReleaseConflict',
+  'libraryGovernance.recognizeIngestDraft',
 ] as const;
 export type LibraryGovernanceCommand = (typeof LIBRARY_GOVERNANCE_COMMANDS)[number];
 
@@ -616,6 +645,189 @@ export interface LibraryGovernanceSacdExtractJobStatus {
   startedAt?: number;
   updatedAt: number;
   error?: string;
+}
+
+export type LibraryGovernanceReleaseRecognitionState =
+  | 'exact_edition'
+  | 'release_group'
+  | 'local_curated'
+  | 'conflict_pending'
+  | 'unmatched'
+  | 'independent_local';
+
+export interface LibraryGovernanceRecognitionCandidateItem {
+  source: 'musicbrainz' | 'discogs' | 'acoustid' | 'netease' | 'itunes';
+  evidenceTier: 'strong' | 'weak';
+  method: string;
+  externalReleaseId: string;
+  externalGroupId?: string;
+  title: string;
+  artist: string;
+  year?: number;
+  country?: string;
+  media?: string;
+  label?: string;
+  catalogNumber?: string;
+  barcode?: string;
+  editionLabel?: string;
+  artworkUrl?: string;
+  trackCount: number;
+  score: number;
+  avgDurationDeltaMs: number;
+  maxDurationDeltaMs: number;
+  hardConflicts: readonly string[];
+  softConflicts?: readonly string[];
+  alignments: readonly {
+    localTrackId: string;
+    discNumber: number;
+    trackNumber: number;
+    externalTitle: string;
+    externalArtist?: string;
+    localDurationMs?: number | null;
+    externalDurationMs?: number;
+    durationDeltaMs?: number;
+    withinTolerance: boolean;
+  }[];
+}
+
+export type LibraryGovernanceUpstreamLookupStatus =
+  | 'ok'
+  | 'not_found'
+  | 'auth_error'
+  | 'rate_limited'
+  | 'unavailable'
+  | 'partial_failed';
+
+export type LibraryGovernanceSourceHealthStatus =
+  | 'unconfigured'
+  | 'configured'
+  | 'ok'
+  | 'auth_error'
+  | 'rate_limited'
+  | 'unavailable';
+
+export interface LibraryGovernanceReleaseRecognitionItem {
+  releaseUnitKey: string;
+  rootId: string;
+  relativeDir: string;
+  displayTitle: string;
+  displayArtist: string;
+  localYear?: number;
+  localEditionLabel?: string;
+  state: LibraryGovernanceReleaseRecognitionState;
+  evidenceFingerprint: string;
+  primarySource?: string;
+  externalReleaseId?: string;
+  externalGroupId?: string;
+  confidence: number;
+  confirmedByUser: boolean;
+  batchId?: string;
+  lastQueryStatus?: LibraryGovernanceUpstreamLookupStatus;
+  lastCheckedAt?: number;
+  conflictReasons: readonly string[];
+  selected?: LibraryGovernanceRecognitionCandidateItem;
+  candidates: readonly LibraryGovernanceRecognitionCandidateItem[];
+  mappingAudit?: {
+    kind: 'exact' | 'rekeyed' | 'merged' | 'split' | 'mapping_pending';
+    sourceSkeletonKeys?: readonly string[];
+    memberCount?: number;
+  };
+  borrowedBatches?: readonly {
+    batchId: string;
+    source: string;
+    externalReleaseId: string;
+    title: string;
+    fields: readonly string[];
+    affectedCount: number;
+    createdAt: number;
+  }[];
+  /** 单调递增乐观并发版本号（防同毫秒重放覆盖最新人工决定） */
+  recordVersion?: number;
+  updatedAt: number;
+}
+
+export interface LibraryGovernanceRecognitionConfig {
+  discogsConfigured: boolean;
+  acoustIdConfigured: boolean;
+  fpcalcAvailable: boolean;
+  storageBackend?: 'safe_storage' | 'memory_only';
+  /** 1A：空闲时自动续批巡航存量与新歌（默认开启） */
+  autoBackfillEnabled?: boolean;
+  /** 2B：唯一强证据且零冲突的精确版次自动规范未锁定展示字段（仅写私有库可撤回，默认开启） */
+  autoNormalizeExactEnabled?: boolean;
+  retryPendingCount?: number;
+  sourceHealth?: {
+    musicbrainz: LibraryGovernanceSourceHealthStatus;
+    discogs: LibraryGovernanceSourceHealthStatus;
+    acoustid: LibraryGovernanceSourceHealthStatus;
+    itunes: LibraryGovernanceSourceHealthStatus;
+    netease: LibraryGovernanceSourceHealthStatus;
+  };
+  stateCounts: Record<LibraryGovernanceReleaseRecognitionState, number>;
+}
+
+export interface LibraryGovernanceReleaseRecognitionJobStatus {
+  state: 'idle' | 'running' | 'completed' | 'stopped' | 'error';
+  onlyPending?: boolean;
+  rootId?: string;
+  totalReleases: number;
+  totalEligibleReleases?: number;
+  remainingReleases?: number;
+  nextCursor?: string;
+  processedReleases: number;
+  exactEditionCount: number;
+  releaseGroupCount: number;
+  localCuratedCount: number;
+  conflictCount: number;
+  unmatchedCount: number;
+  skippedCount: number;
+  mappingPendingCount?: number;
+  currentRelease?: string;
+  startedAt?: number;
+  updatedAt: number;
+  error?: string;
+}
+
+export interface LibraryGovernanceIngestRecognitionTrackInput {
+  trackId: string;
+  relativePath: string;
+  audioFormat: string;
+  discNumber?: number | null;
+  trackNumber?: number | null;
+  durationMs?: number | null;
+  title: string;
+  artist: string;
+  album: string;
+  albumArtist?: string;
+  year?: number | null;
+  rawFields?: Readonly<Record<string, unknown>>;
+}
+
+export interface LibraryGovernanceIngestRecognitionResult {
+  state: LibraryGovernanceReleaseRecognitionState;
+  method: string;
+  confidence: number;
+  isCompilation: boolean;
+  isClassical: boolean;
+  classicalComposer?: string;
+  totalUnits?: number;
+  coveredTrackIds?: readonly string[];
+  uncoveredTrackIds?: readonly string[];
+  lookupStatus?: LibraryGovernanceUpstreamLookupStatus;
+  partialFailure?: boolean;
+  hardEvidenceSummary: {
+    hasDiscId: boolean;
+    musicBrainzDiscId?: string;
+    barcodes: readonly string[];
+    catalogNumbers: readonly string[];
+    labels: readonly string[];
+    editionHints: readonly string[];
+    ripLogCount: number;
+    cueSafetyWarnings?: readonly string[];
+  };
+  selected?: LibraryGovernanceRecognitionCandidateItem;
+  candidates: readonly LibraryGovernanceRecognitionCandidateItem[];
+  conflictReasons: readonly string[];
 }
 
 export interface LibraryGovernanceCommandPayloads {
@@ -762,6 +974,47 @@ export interface LibraryGovernanceCommandPayloads {
   'libraryGovernance.startSacdExtract': { assetIds?: readonly string[] };
   'libraryGovernance.stopSacdExtract': Record<string, never>;
   'libraryGovernance.getSacdExtractStatus': Record<string, never>;
+  'libraryGovernance.getRecognitionConfig': Record<string, never>;
+  'libraryGovernance.setRecognitionConfig': {
+    discogsToken?: string | null;
+    acoustIdClientKey?: string | null;
+    storageBackend?: 'safe_storage' | 'memory_only';
+    autoBackfillEnabled?: boolean;
+    autoNormalizeExactEnabled?: boolean;
+  };
+  'libraryGovernance.listReleaseRecognitions': {
+    state?: 'all' | LibraryGovernanceReleaseRecognitionState;
+    query?: string;
+    offset?: number;
+    limit?: number;
+  };
+  'libraryGovernance.startReleaseRecognition': {
+    maxReleases?: number;
+    onlyPending?: boolean;
+    rootId?: string;
+    cursor?: string;
+    unmatchedCooldownMs?: number;
+  };
+  'libraryGovernance.stopReleaseRecognition': Record<string, never>;
+  'libraryGovernance.getReleaseRecognitionStatus': Record<string, never>;
+  'libraryGovernance.resolveReleaseConflict': {
+    releaseUnitKey: string;
+    action: 'confirm_candidate' | 'mark_independent' | 'unmark_independent' | 'revert';
+    candidateSource?: 'musicbrainz' | 'discogs' | 'acoustid' | 'netease' | 'itunes';
+    externalReleaseId?: string;
+    confirmMode?: 'borrow_metadata' | 'confirm_edition' | 'mark_edition_only';
+    applyFields?: readonly ('title' | 'artist' | 'album' | 'year' | 'editionLabel')[];
+    onlyFillMissing?: boolean;
+    keepOpenForVerification?: boolean;
+    expectedState?: LibraryGovernanceReleaseRecognitionState;
+    expectedUpdatedAt?: number;
+    expectedVersion?: number;
+  };
+  'libraryGovernance.recognizeIngestDraft': {
+    albumDirPath?: string;
+    cueTexts?: readonly string[];
+    tracks: readonly LibraryGovernanceIngestRecognitionTrackInput[];
+  };
 }
 
 export interface LibraryGovernanceCommandResults {
@@ -770,7 +1023,7 @@ export interface LibraryGovernanceCommandResults {
   'libraryGovernance.listIssues': LibraryGovernanceIssuePage;
   'libraryGovernance.previewFix': LibraryGovernanceFixPreview;
   'libraryGovernance.applyFix': LibraryGovernanceBatchReceipt;
-  'libraryGovernance.undoBatch': { batchId: string; revertedCount: number };
+  'libraryGovernance.undoBatch': { batchId: string; revertedCount: number; preservedConflictCount?: number };
   'libraryGovernance.listBatches': { batches: readonly LibraryGovernanceBatchSummary[] };
   'libraryGovernance.startDurationScan': LibraryGovernanceDurationJobStatus;
   'libraryGovernance.stopDurationScan': LibraryGovernanceDurationJobStatus;
@@ -848,6 +1101,24 @@ export interface LibraryGovernanceCommandResults {
   'libraryGovernance.startSacdExtract': LibraryGovernanceSacdExtractJobStatus;
   'libraryGovernance.stopSacdExtract': LibraryGovernanceSacdExtractJobStatus;
   'libraryGovernance.getSacdExtractStatus': LibraryGovernanceSacdExtractJobStatus;
+  'libraryGovernance.getRecognitionConfig': LibraryGovernanceRecognitionConfig;
+  'libraryGovernance.setRecognitionConfig': LibraryGovernanceRecognitionConfig;
+  'libraryGovernance.listReleaseRecognitions': {
+    total: number;
+    counts: Record<LibraryGovernanceReleaseRecognitionState, number>;
+    items: readonly LibraryGovernanceReleaseRecognitionItem[];
+  };
+  'libraryGovernance.startReleaseRecognition': LibraryGovernanceReleaseRecognitionJobStatus;
+  'libraryGovernance.stopReleaseRecognition': LibraryGovernanceReleaseRecognitionJobStatus;
+  'libraryGovernance.getReleaseRecognitionStatus': LibraryGovernanceReleaseRecognitionJobStatus;
+  'libraryGovernance.resolveReleaseConflict': {
+    releaseUnitKey: string;
+    state: LibraryGovernanceReleaseRecognitionState;
+    affectedCount: number;
+    preservedConflictCount?: number;
+    batchId?: string;
+  };
+  'libraryGovernance.recognizeIngestDraft': LibraryGovernanceIngestRecognitionResult;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -1062,7 +1333,66 @@ export function isLibraryGovernanceCommandPayload(command: LibraryGovernanceComm
     case 'libraryGovernance.scanSacdMasters':
     case 'libraryGovernance.stopSacdExtract':
     case 'libraryGovernance.getSacdExtractStatus':
+    case 'libraryGovernance.getRecognitionConfig':
+    case 'libraryGovernance.stopReleaseRecognition':
+    case 'libraryGovernance.getReleaseRecognitionStatus':
       return Reflect.ownKeys(payload).length === 0;
+    case 'libraryGovernance.setRecognitionConfig':
+      return (payload.discogsToken === undefined || payload.discogsToken === null || (typeof payload.discogsToken === 'string' && payload.discogsToken.length <= 256))
+        && (payload.acoustIdClientKey === undefined || payload.acoustIdClientKey === null || (typeof payload.acoustIdClientKey === 'string' && payload.acoustIdClientKey.length <= 128))
+        && (payload.storageBackend === undefined || payload.storageBackend === 'safe_storage' || payload.storageBackend === 'memory_only')
+        && (payload.autoBackfillEnabled === undefined || typeof payload.autoBackfillEnabled === 'boolean')
+        && (payload.autoNormalizeExactEnabled === undefined || typeof payload.autoNormalizeExactEnabled === 'boolean');
+    case 'libraryGovernance.listReleaseRecognitions':
+      return (payload.state === undefined || ['all', 'exact_edition', 'release_group', 'local_curated', 'conflict_pending', 'unmatched', 'independent_local'].includes(String(payload.state)))
+        && isOptionalString(payload.query, 200)
+        && isOptionalNonNegInt(payload.offset)
+        && (payload.limit === undefined || (typeof payload.limit === 'number' && Number.isSafeInteger(payload.limit) && payload.limit >= 1 && payload.limit <= 200));
+    case 'libraryGovernance.startReleaseRecognition':
+      return (payload.maxReleases === undefined || (typeof payload.maxReleases === 'number' && Number.isSafeInteger(payload.maxReleases) && payload.maxReleases >= 1 && payload.maxReleases <= 10_000))
+        && (payload.onlyPending === undefined || typeof payload.onlyPending === 'boolean')
+        && isOptionalString(payload.rootId, 256)
+        && isOptionalString(payload.cursor, 300)
+        && (payload.unmatchedCooldownMs === undefined || (typeof payload.unmatchedCooldownMs === 'number' && Number.isFinite(payload.unmatchedCooldownMs) && payload.unmatchedCooldownMs >= 0));
+    case 'libraryGovernance.resolveReleaseConflict': {
+      const action = String(payload.action);
+      const isConfirm = action === 'confirm_candidate';
+      const hasValidMode =
+        payload.confirmMode === 'borrow_metadata' ||
+        payload.confirmMode === 'confirm_edition' ||
+        payload.confirmMode === 'mark_edition_only';
+      const hasValidSource = ['musicbrainz', 'discogs', 'acoustid', 'netease', 'itunes'].includes(
+        String(payload.candidateSource),
+      );
+      return isNonEmptyString(payload.releaseUnitKey, 300)
+        && ['confirm_candidate', 'mark_independent', 'unmark_independent', 'revert'].includes(action)
+        && (isConfirm
+          ? (hasValidSource && isNonEmptyString(payload.externalReleaseId, 256) && hasValidMode)
+          : ((payload.candidateSource === undefined || hasValidSource)
+            && isOptionalString(payload.externalReleaseId, 256)
+            && (payload.confirmMode === undefined || hasValidMode)))
+        && (payload.onlyFillMissing === undefined || typeof payload.onlyFillMissing === 'boolean')
+        && (payload.keepOpenForVerification === undefined || typeof payload.keepOpenForVerification === 'boolean')
+        && (payload.expectedState === undefined || ['exact_edition', 'release_group', 'local_curated', 'conflict_pending', 'unmatched', 'independent_local'].includes(String(payload.expectedState)))
+        && (payload.expectedUpdatedAt === undefined || (typeof payload.expectedUpdatedAt === 'number' && Number.isSafeInteger(payload.expectedUpdatedAt) && payload.expectedUpdatedAt >= 0))
+        && (payload.expectedVersion === undefined || (typeof payload.expectedVersion === 'number' && Number.isSafeInteger(payload.expectedVersion) && payload.expectedVersion >= 1))
+        && (payload.applyFields === undefined
+          ? !(isConfirm && payload.confirmMode !== 'mark_edition_only')
+          : (Array.isArray(payload.applyFields) && payload.applyFields.length >= 1 && payload.applyFields.length <= 8 && payload.applyFields.every((f) => ['title', 'artist', 'album', 'year', 'editionLabel'].includes(String(f)))));
+    }
+    case 'libraryGovernance.recognizeIngestDraft': {
+      const cueTextsOk = payload.cueTexts === undefined
+        || (Array.isArray(payload.cueTexts)
+          && payload.cueTexts.length <= 32
+          && payload.cueTexts.every((c) => typeof c === 'string' && c.length <= 1024 * 1024)
+          && payload.cueTexts.reduce((sum, c) => sum + c.length, 0) <= 2 * 1024 * 1024);
+      return isOptionalString(payload.albumDirPath, 4096)
+        && cueTextsOk
+        && Array.isArray(payload.tracks)
+        && payload.tracks.length >= 1
+        && payload.tracks.length <= 500
+        && payload.tracks.every((t) => isPlainRecord(t) && isNonEmptyString(t.trackId, 256) && typeof t.relativePath === 'string' && typeof t.title === 'string' && typeof t.artist === 'string' && typeof t.album === 'string');
+    }
     case 'libraryGovernance.listSacdMasters':
       return (payload.status === undefined || ['all', 'master_only', 'linked_dsf'].includes(String(payload.status)))
         && isOptionalString(payload.query, 200)
@@ -1180,5 +1510,18 @@ export function isLibraryGovernanceCommandResult(command: LibraryGovernanceComma
     case 'libraryGovernance.stopSacdExtract':
     case 'libraryGovernance.getSacdExtractStatus':
       return typeof value.state === 'string' && typeof value.totalMasters === 'number';
+    case 'libraryGovernance.getRecognitionConfig':
+    case 'libraryGovernance.setRecognitionConfig':
+      return typeof value.discogsConfigured === 'boolean' && typeof value.acoustIdConfigured === 'boolean' && isPlainRecord(value.stateCounts);
+    case 'libraryGovernance.listReleaseRecognitions':
+      return typeof value.total === 'number' && Array.isArray(value.items) && isPlainRecord(value.counts);
+    case 'libraryGovernance.startReleaseRecognition':
+    case 'libraryGovernance.stopReleaseRecognition':
+    case 'libraryGovernance.getReleaseRecognitionStatus':
+      return typeof value.state === 'string' && typeof value.totalReleases === 'number';
+    case 'libraryGovernance.resolveReleaseConflict':
+      return isNonEmptyString(value.releaseUnitKey, 300) && typeof value.state === 'string' && typeof value.affectedCount === 'number';
+    case 'libraryGovernance.recognizeIngestDraft':
+      return typeof value.state === 'string' && typeof value.method === 'string' && Array.isArray(value.candidates) && isPlainRecord(value.hardEvidenceSummary);
   }
 }

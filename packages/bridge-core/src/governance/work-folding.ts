@@ -20,25 +20,41 @@ const BUILTIN_WORK_ARTIST_ALIASES: Readonly<Record<string, string>> = {
   mariah: 'Mariah Carey',
 };
 
-const TRAD_TO_SIMP: ReadonlyArray<[RegExp, string]> = [
-  [/紀錄/gu, '记录'], [/記錄/gu, '记录'], [/精選/gu, '精选'], [/選輯/gu, '选集'], [/选辑/gu, '选集'],
-  [/專輯/gu, '专辑'], [/演唱會/gu, '演唱会'], [/音樂/gu, '音乐'], [/樂/gu, '乐'], [/愛/gu, '爱'],
-  [/夢/gu, '梦'], [/風/gu, '风'], [/雲/gu, '云'], [/歲/gu, '岁'], [/舊/gu, '旧'], [/這/gu, '这'],
-  [/說/gu, '说'], [/為/gu, '为'], [/與/gu, '与'], [/對/gu, '对'], [/無/gu, '无'], [/來/gu, '来'],
-  [/時/gu, '时'], [/間/gu, '间'], [/開/gu, '开'], [/關/gu, '关'], [/門/gu, '门'], [/見/gu, '见'],
-  [/聽/gu, '听'], [/歌/gu, '歌'], [/聲/gu, '声'], [/情/gu, '情'], [/傷/gu, '伤'], [/淚/gu, '泪'],
-  [/點/gu, '点'], [/頭/gu, '头'], [/過/gu, '过'], [/還/gu, '还'], [/國/gu, '国'], [/語/gu, '语'],
-  [/粵/gu, '粤'], [/華/gu, '华'], [/張/gu, '张'], [/學/gu, '学'], [/陳/gu, '陈'], [/劉/gu, '刘'],
-  [/黃/gu, '黄'], [/楊/gu, '杨'], [/鄧/gu, '邓'], [/鄭/gu, '郑'], [/謝/gu, '谢'], [/許/gu, '许'],
-  [/譚/gu, '谭'], [/葉/gu, '叶'], [/羅/gu, '罗'], [/鐘/gu, '钟'], [/鍾/gu, '钟'], [/蘇/gu, '苏'],
-  [/蕭/gu, '萧'], [/盧/gu, '卢'], [/鄺/gu, '邝'], [/鳳/gu, '凤'], [/龍/gu, '龙'], [/齊/gu, '齐'],
-  [/脈/gu, '脉'], [/選/gu, '选'], [/專/gu, '专'], [/輯/gu, '辑'], [/紀/gu, '纪'], [/雙/gu, '双'],
-];
+const TRAD_TO_SIMP_CHAR: ReadonlyMap<string, string> = new Map<string, string>([
+  ['紀', '纪'], ['錄', '录'], ['選', '选'], ['專', '专'], ['輯', '辑'], ['會', '会'], ['樂', '乐'],
+  ['愛', '爱'], ['夢', '梦'], ['風', '风'], ['雲', '云'], ['歲', '岁'], ['舊', '旧'], ['這', '这'],
+  ['說', '说'], ['為', '为'], ['與', '与'], ['對', '对'], ['無', '无'], ['來', '来'], ['時', '时'],
+  ['間', '间'], ['開', '开'], ['關', '关'], ['門', '门'], ['見', '见'], ['聽', '听'], ['聲', '声'],
+  ['傷', '伤'], ['淚', '泪'], ['點', '点'], ['頭', '头'], ['過', '过'], ['還', '还'], ['國', '国'],
+  ['語', '语'], ['粵', '粤'], ['華', '华'], ['張', '张'], ['學', '学'], ['陳', '陈'], ['劉', '刘'],
+  ['黃', '黄'], ['楊', '杨'], ['鄧', '邓'], ['鄭', '郑'], ['謝', '谢'], ['許', '许'], ['譚', '谭'],
+  ['葉', '叶'], ['羅', '罗'], ['鐘', '钟'], ['鍾', '钟'], ['蘇', '苏'], ['蕭', '萧'], ['盧', '卢'],
+  ['鄺', '邝'], ['鳳', '凤'], ['龍', '龙'], ['齊', '齐'], ['脈', '脉'], ['雙', '双'], ['綺', '绮'],
+  ['貞', '贞'], ['隊', '队'],
+]);
+const SELECT_COMPILATION_RE = /[選选][輯辑]/gu;
 
 function foldZh(input: string): string {
   let out = input.normalize('NFKC');
-  for (const [re, rep] of TRAD_TO_SIMP) out = out.replace(re, rep);
-  return out;
+  if (out.includes('輯') || out.includes('辑')) {
+    out = out.replace(SELECT_COMPILATION_RE, '选集');
+  }
+  let changed = false;
+  let rebuilt = '';
+  for (let i = 0; i < out.length; i += 1) {
+    const ch = out[i]!;
+    const mapped = TRAD_TO_SIMP_CHAR.get(ch);
+    if (mapped !== undefined) {
+      if (!changed) {
+        rebuilt = out.slice(0, i);
+        changed = true;
+      }
+      rebuilt += mapped;
+    } else if (changed) {
+      rebuilt += ch;
+    }
+  }
+  return changed ? rebuilt : out;
 }
 
 export function extractPureAlbumTitle(rawTitle: string, primaryArtist?: string): string {
@@ -463,4 +479,52 @@ export function foldAlbumsIntoWorks<T extends LocalAlbumSummary>(
       multiEditionWorkCount,
     },
   };
+}
+
+/**
+ * 封面观察回填等不改变专辑成员与折叠结构的纯元数据更新快速路径：
+ * O(N) 原位刷新 `work.primary`、`work.editions[].artworkAvailable` 与 `workByAlbumKey` 索引，
+ * 避免 1.3 万张专辑重复全量多版本折叠，同时保持详情页版本抽屉与索引映射完全同步。
+ */
+export function refreshFoldedAlbumsResult<T extends LocalAlbumSummary>(
+  cached: FoldAlbumsResult<T>,
+  items: readonly T[],
+): FoldAlbumsResult<T> {
+  const byKey = new Map<string, T>();
+  for (const item of items) byKey.set(`${item.rootId}\0${item.id}`, item);
+  let anyChanged = false;
+  const works = cached.works.map((work) => {
+    const updatedPrimary = byKey.get(`${work.primary.rootId}\0${work.primary.id}`);
+    const primaryChanged = Boolean(updatedPrimary && updatedPrimary !== work.primary);
+    let editionsChanged = false;
+    const nextEditions = work.editions.map((ed) => {
+      const updatedEd = byKey.get(`${ed.rootId}\0${ed.id}`);
+      if (updatedEd) {
+        const nextArtworkAvailable = Boolean(updatedEd.artworkAvailable || updatedEd.artworkState === 'available');
+        if (nextArtworkAvailable !== ed.artworkAvailable) {
+          editionsChanged = true;
+          return { ...ed, artworkAvailable: nextArtworkAvailable };
+        }
+      }
+      return ed;
+    });
+    if (primaryChanged || editionsChanged) {
+      anyChanged = true;
+      return {
+        ...work,
+        primary: updatedPrimary ?? work.primary,
+        editions: editionsChanged ? nextEditions : work.editions,
+      };
+    }
+    return work;
+  });
+  if (!anyChanged) return cached;
+  const workByAlbumKey = new Map<string, FoldedAlbumWork<T>>();
+  for (const work of works) {
+    workByAlbumKey.set(`${work.primary.rootId}\0${work.primary.id}`, work);
+    for (const ed of work.editions) {
+      workByAlbumKey.set(`${ed.rootId}\0${ed.id}`, work);
+    }
+  }
+  return { ...cached, works, workByAlbumKey };
 }

@@ -576,7 +576,7 @@ export async function dispatchC19MobileOneRoute(ctx: C19RouteContext): Promise<M
         recordingId: recId,
         title: heart.recording.title,
         artists: [...heart.recording.artists],
-        album: heart.recording.album ?? decision.selected?.album ?? null,
+        album: heart.recording.album?.trim() || decision.selected?.album?.trim() || null,
         heartedAtMs: heart.firstObservedAt,
         heartRevision: computeAuthoritativeHeartRevision(datasetId, memberId, recId, heart, pref),
         resolutionState: decision.resolutionState,

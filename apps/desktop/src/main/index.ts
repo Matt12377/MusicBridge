@@ -88,6 +88,12 @@ declare const __MUSIC_BRIDGE_COLLECTION_READONLY_DIAGNOSTICS__: boolean
 declare const __MUSIC_BRIDGE_MEDIA_WORKER_SHA256__: string
 declare const __MUSIC_BRIDGE_COLLECTION_SCALE_DIAGNOSTICS__: boolean
 import { createCollectionScaleMainProbe } from './collection-scale-main-probe.js'
+import {
+  createRecognitionSecretsStore,
+  hydrateRecognitionSecretsToCore,
+  RecognitionSecretsError,
+  type RecognitionSecretsStore,
+} from './recognition-secrets.js'
 
 declare const __MUSIC_BRIDGE_DEVELOPMENT_BUILD__: boolean
 declare const __MUSIC_BRIDGE_PACKAGED_ROUTE_DIAGNOSTICS__: boolean
@@ -1708,6 +1714,7 @@ function registerAppShellHandlers(): void {
 function registerIpcHandlers(
   supervisor: CoreSupervisor,
   credentialVault: CredentialVault,
+  recognitionSecrets: RecognitionSecretsStore,
 ): void {
   if (!coreDataDirectory) throw new Error('命令outbox缺少私有数据目录')
   if (!mobileConnectionSettings) throw new Error('移动连接设置尚未初始化。')
@@ -2610,6 +2617,63 @@ function registerIpcHandlers(
   registerPerformanceHandler('libraryGovernance:sacd-extract-status', (event) =>
     invokeCore(event, () => supervisor.request('libraryGovernance.getSacdExtractStatus', {})),
   )
+  registerPerformanceHandler('libraryGovernance:recognition-config-get', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.getRecognitionConfig', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:recognition-config-set', (event, payload: unknown) =>
+    invokeCore(event, async () => {
+      const raw = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as {
+        discogsToken?: unknown
+        acoustIdClientKey?: unknown
+        autoBackfillEnabled?: unknown
+        autoNormalizeExactEnabled?: unknown
+      }
+      const secretUpdate: { discogsToken?: string | null; acoustIdClientKey?: string | null } = {}
+      let hasSecretUpdate = false
+      if (raw.discogsToken === null || typeof raw.discogsToken === 'string') {
+        secretUpdate.discogsToken = raw.discogsToken
+        hasSecretUpdate = true
+      }
+      if (raw.acoustIdClientKey === null || typeof raw.acoustIdClientKey === 'string') {
+        secretUpdate.acoustIdClientKey = raw.acoustIdClientKey
+        hasSecretUpdate = true
+      }
+      const policyUpdate: { autoBackfillEnabled?: boolean; autoNormalizeExactEnabled?: boolean } = {}
+      if (typeof raw.autoBackfillEnabled === 'boolean') {
+        policyUpdate.autoBackfillEnabled = raw.autoBackfillEnabled
+      }
+      if (typeof raw.autoNormalizeExactEnabled === 'boolean') {
+        policyUpdate.autoNormalizeExactEnabled = raw.autoNormalizeExactEnabled
+      }
+      try {
+        const persisted = hasSecretUpdate ? await recognitionSecrets.applyUpdate(secretUpdate) : {}
+        return await supervisor.request('libraryGovernance.setRecognitionConfig', {
+          ...persisted,
+          ...policyUpdate,
+        })
+      } catch (error) {
+        if (error instanceof RecognitionSecretsError) {
+          throw new CoreIpcError('INTERNAL_ERROR', error.message)
+        }
+        throw error
+      }
+    }),
+  )
+  registerPerformanceHandler('libraryGovernance:list-release-recognitions', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.listReleaseRecognitions', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.listReleaseRecognitions'])),
+  )
+  registerPerformanceHandler('libraryGovernance:start-release-recognition', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.startReleaseRecognition', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.startReleaseRecognition'])),
+  )
+  registerPerformanceHandler('libraryGovernance:stop-release-recognition', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.stopReleaseRecognition', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:release-recognition-status', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.getReleaseRecognitionStatus', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:resolve-release-conflict', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.resolveReleaseConflict', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.resolveReleaseConflict'])),
+  )
   installAudioEngineHandlers({
     handle: (channel, handler) => registerPerformanceHandler(channel, handler),
     invokeCore,
@@ -3353,6 +3417,7 @@ function createCoreSupervisor(
 async function prepareCoreDataDirectory(): Promise<{
   dataDirectory: string
   credentialVault: CredentialVault
+  recognitionSecrets: RecognitionSecretsStore
 }> {
   const dataDirectory = path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'data')
   await mkdir(dataDirectory, { recursive: true, mode: 0o700 })
@@ -3369,6 +3434,10 @@ async function prepareCoreDataDirectory(): Promise<{
     dataDirectory,
     credentialVault: new CredentialVault({
       filePath: path.join(dataDirectory, 'netease.credential'),
+      storage: safeStorage,
+    }),
+    recognitionSecrets: createRecognitionSecretsStore({
+      dataDirectory,
       storage: safeStorage,
     }),
   }
@@ -3506,6 +3575,10 @@ async function bootstrap(): Promise<void> {
           clearCredential: () => client.request('auth.clearCredential', {}),
         },
       })
+      await hydrateRecognitionSecretsToCore({
+        store: prepared.recognitionSecrets,
+        setConfig: (payload) => client.request('libraryGovernance.setRecognitionConfig', payload),
+      }).catch(() => undefined)
       lifecycleProbe.mark('onready-complete')
     },
     onEvent: (event) => {
@@ -3644,6 +3717,12 @@ async function bootstrap(): Promise<void> {
       { code: provisioningStatus.toUpperCase() })
   }
   remoteCoreStartup?.assertCurrent()
+  if (!packagedRendererProbe) {
+    await hydrateRecognitionSecretsToCore({
+      store: prepared.recognitionSecrets,
+      setConfig: (payload) => supervisor.request('libraryGovernance.setRecognitionConfig', payload),
+    }).catch(() => undefined)
+  }
   initialProvisioningComplete = true
   if (isCoreRestartCredentialRecoveryGate) {
     const initialLoginReady = supervisor.restarts === 0 && await waitForProviderConfigured(supervisor, prepared.credentialVault)
@@ -4365,7 +4444,7 @@ async function bootstrap(): Promise<void> {
   if (!isStartupTest && !isUiE2e) await mobileConnectionSettings.restore()
   remoteCoreStartup?.assertCurrent()
   if (isStartupTest) startupGatePhase = 'handlers'
-  registerIpcHandlers(supervisor, prepared.credentialVault)
+  registerIpcHandlers(supervisor, prepared.credentialVault, prepared.recognitionSecrets)
   // 合成冷启动会紧接着退出；先等刚登记的工作台资源完成同一轮绑定，再从窗口核验三个真实接口。
   if (isStartupTest) {
     startupGatePhase = 'workbench'

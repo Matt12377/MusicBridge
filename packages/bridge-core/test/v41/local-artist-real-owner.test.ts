@@ -115,7 +115,7 @@ test('单专辑定向入库后，privateArtistSearchChanges 走同目录增量�
       parserVersion: 'rust-media-worker-v1', outcome: 'accepted' as const, reused: false,
       fields: { title: idx === 0 ? '尘埃' : '嗯', artist: '王菲', albumArtist: '王菲', album: '是名王菲', year: '2026', track: String(idx + 1), disc: '1' },
       failureCode: null,
-      readFacts: { technical: { container: 'WAVE' as const, codec: 'PCM', lossless: true, sampleRateHz: 44100, channels: 2, bitsPerSample: 16, durationSeconds: 180, evidence: 'bounded-parser-reported' as const }, coverEvidence: [], readEvidence: { bytesRead: Number(st.size), readCalls: 1, maxReadBytes: Number(st.size), allocationBytes: 0, elapsedMs: 1, wholeAudioHash: false, wholeAudioDecode: false } },
+      readFacts: { technical: { container: 'WAVE' as const, codec: 'PCM', lossless: true, sampleRateHz: 44100, channels: 2, bitsPerSample: 16, durationSeconds: 180, evidence: 'bounded-parser-reported' as const }, coverEvidence: [], readEvidence: { bytesRead: Number(st.size), readCalls: 1, maxReadBytes: Number(st.size), allocationBytes: 0, elapsedMs: 1, wholeAudioHash: false as const, wholeAudioDecode: false as const } },
     });
   }
   const root = repository.localCatalog.root(seeded.rootId);

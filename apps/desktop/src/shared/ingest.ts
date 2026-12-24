@@ -1,3 +1,5 @@
+import type { LibraryGovernanceIngestRecognitionResult } from '@music-bridge/contracts'
+
 export const ingestCategories = ['华语', '欧美', '日韩', '古典', '爵士', '纯音乐'] as const
 export type Category = typeof ingestCategories[number]
 export type InboxSource = 'cache' | 'nas'
@@ -49,6 +51,7 @@ export interface IngestApi {
   onDrop(handler:(ticket:string)=>void):()=>void
   drop(ticket:string, category: Category): Promise<IngestReport | null>
   prepare(id: string, options: IngestOptions, supplement: boolean): Promise<IngestReport>
+  recognize?(id: string): Promise<LibraryGovernanceIngestRecognitionResult>
   commit(id: string, decision: IngestDecision): Promise<{target: string; scanned: boolean}>
   retryScan(): Promise<boolean>
   pendingScan(): Promise<boolean>

@@ -16,6 +16,7 @@ import { CollectionError } from '../collection/repository.js';
 import { SpreadsheetReadError } from '../collection/spreadsheet-files.js';
 import { SpreadsheetParseError } from '../collection/spreadsheet-parser.js';
 import { LocalArtistSearchError } from '../collection/local-artist-search.js';
+import { LibraryGovernanceError } from '../governance/errors.js';
 
 // 线程内领域异常只在持有原型的所有者处投影；跨线程传递沿用原公开错误合同。
 export function responseFailure(
@@ -73,6 +74,9 @@ export function failureForError(id: string, error: unknown, command: IpcRequest[
     const code = error.code === 'BACKEND_NOT_CERTIFIED' ? 'NOT_READY' : error.code === 'INVALID_REQUEST' ? 'INVALID_IPC_REQUEST'
       : ['PLAN_CHANGED', 'COPY_UNAVAILABLE', 'ATTEMPT_CONFLICT', 'VERSION_MISMATCH', 'INVALID_TRANSITION', 'COMMAND_CONFLICT'].includes(error.code) ? 'INVENTORY_CONFLICT' : 'INVENTORY_UNAVAILABLE';
     return responseFailure(id, code, '录音操作未获确认，请刷新计划与录音状态；未认证后端不能开始正式录音。');
+  }
+  if (error instanceof LibraryGovernanceError) {
+    return responseFailure(id, error.code, error.message);
   }
   if (error instanceof OutputCheckError) return responseFailure(id, 'INVENTORY_CONFLICT', error.message);
   if (error instanceof RecordingPlanError) return responseFailure(id, 'INVENTORY_CONFLICT', error.message);

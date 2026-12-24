@@ -193,8 +193,18 @@ export function parseCueSheet(
 
     const fileMatch = /^FILE\s+"([^"]+)"\s+(?:WAVE|BINARY|MP3|AIFF)$/iu.exec(s)
     if (fileMatch) {
-      requireGate(!matchedAudio, invalid)
       const ref = fileMatch[1].normalize('NFC')
+      if (matchedAudio) {
+        const sameAudio =
+          ref.toLowerCase() === matchedAudio.toLowerCase() ||
+          path.parse(ref).name.toLowerCase() === path.parse(matchedAudio).name.toLowerCase()
+        requireGate(
+          false,
+          sameAudio
+            ? `CUE 含重复同源 FILE/起点引用（重复指向 ${ref}），可参考曲表但禁止自动分轨或自动定版，请人工核对时间轴。`
+            : invalid,
+        )
+      }
       requireGate(!/[\\/]/u.test(ref) && ref !== '.' && ref !== '..', invalid)
       let resolved = audioLookup.get(ref)
       if (!resolved && audioCandidates.length === 1) {

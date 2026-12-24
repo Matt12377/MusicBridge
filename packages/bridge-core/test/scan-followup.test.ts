@@ -154,9 +154,9 @@ test('失败和取消不触发处理，部分成功保留失败提示，跳过�
   assert.deepEqual(calls,['甲曲']);
   assert.equal(m.getSnapshot().autoPipeline?.completedStages,1);
   const pipeline = m.getSnapshot().autoPipeline!;
-  assert.equal(pipeline.totalStages,7);
-  assert.equal(pipeline.stages.filter(stage=>stage.state==='skipped').length,6);
-  assert.match(pipeline.summary,/跳过 6 步/u);
+  assert.equal(pipeline.totalStages,8);
+  assert.equal(pipeline.stages.filter(stage=>stage.state==='skipped').length,7);
+  assert.match(pipeline.summary,/跳过 7 步/u);
   assert.match(pipeline.summary,/另有 1 个扫描未成功/u);
 });
 

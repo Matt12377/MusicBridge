@@ -510,6 +510,16 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
           } else {
             if (oneControls.size >= MOBILE_HTTPS_LIMITS.concurrentOneControlRequests) throw serviceFailure(429, 'BUSY')
             oneControls.add(controller)
+            const isHeavyOneRead =
+              request.method === 'GET' &&
+              (target.path === '/mobile/v1/one/home' ||
+                target.path === '/mobile/v1/one/daily35' ||
+                target.path === '/mobile/v1/one/search' ||
+                target.path.startsWith('/mobile/v1/one/catalog/'))
+            if (isHeavyOneRead) {
+              clearTimeout(deadline)
+              deadline = setTimeout(() => { cancel(); response.destroy() }, 60_000)
+            }
           }
           socketTurn = socketGate.enter(request.socket, controller.signal)
           await withAbort(socketTurn.ready, controller.signal)

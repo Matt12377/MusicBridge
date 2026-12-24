@@ -40,6 +40,17 @@ export function artworkIssueAlbumKey(item: LibraryGovernanceIssueItem): string |
   return /^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,255}$/u.test(key) ? key : undefined
 }
 
+export function formatGovernanceError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  if (!raw.trim()) return fallback
+  const cleaned = raw
+    .replace(/^Error invoking remote method '[^']+':\s*/u, '')
+    .replace(/^(?:PublicIpcError|Error):\s*/u, '')
+    .replace(/^\[[A-Z0-9_]+\]\s*/u, '')
+    .trim()
+  return cleaned || fallback
+}
+
 export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   const health = shallowRef<LibraryGovernanceHealthReport | null>(null)
   const healthLoading = ref(false)
@@ -497,7 +508,10 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     actionNotice.value = ''
     try {
       const res = await options.api.undoBatch({ batchId })
-      actionNotice.value = `已撤回批次，共恢复 ${res.revertedCount.toLocaleString()} 条记录。`
+      actionNotice.value =
+        (res.preservedConflictCount ?? 0) > 0
+          ? `已撤回批次，恢复 ${res.revertedCount.toLocaleString()} 条，保留 ${res.preservedConflictCount!.toLocaleString()} 条后续人工编辑。`
+          : `已撤回批次，共恢复 ${res.revertedCount.toLocaleString()} 条记录。`
       await loadHealth(true)
       options.onMutated?.()
     } catch (err) {
@@ -575,19 +589,47 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     }
   }
 
+  function removeCompletedTrackIssueOptimistically(
+    trackId: string,
+    bucket?: 'standalone-whole-disc' | 'uncued-whole-disc' | 'whole-disc-with-splits',
+  ): void {
+    const page = issuePage.value
+    if (page && (!bucket || page.bucket === bucket)) {
+      const nextItems = page.items.filter(item => item.trackId !== trackId)
+      if (nextItems.length !== page.items.length) {
+        const removed = page.items.length - nextItems.length
+        issuePage.value = {
+          ...page,
+          total: Math.max(0, page.total - removed),
+          items: nextItems,
+        }
+      }
+    }
+    if (health.value && bucket) {
+      if (bucket === 'uncued-whole-disc' && health.value.uncuedWholeDiscCount > 0) {
+        health.value = { ...health.value, uncuedWholeDiscCount: health.value.uncuedWholeDiscCount - 1 }
+      } else if (bucket === 'standalone-whole-disc' && health.value.standaloneWholeDiscCount > 0) {
+        health.value = { ...health.value, standaloneWholeDiscCount: health.value.standaloneWholeDiscCount - 1 }
+      }
+    }
+  }
+
   async function toggleTrackRole(item: LibraryGovernanceIssueItem): Promise<void> {
     if (!options.api || !item.trackId) return
     const nextRole = item.role === 'whole_disc_master' ? 'playable_track' : 'whole_disc_master'
     actionError.value = ''
     try {
       await options.api.setTrackRole({ trackId: item.trackId, role: nextRole })
+      if (nextRole === 'whole_disc_master' && (item.bucket === 'uncued-whole-disc' || item.bucket === 'standalone-whole-disc')) {
+        removeCompletedTrackIssueOptimistically(item.trackId, item.bucket)
+      }
       actionNotice.value = nextRole === 'whole_disc_master'
         ? `已将「${item.title || item.relativePath}」标记为整轨母带（保留供录音模块，不混入日常推荐）。`
         : `已将「${item.title || item.relativePath}」恢复为日常单曲。`
       await loadHealth(true)
       options.onMutated?.()
     } catch (err) {
-      actionError.value = err instanceof Error ? err.message : '更新轨目角色失败'
+      actionError.value = formatGovernanceError(err, '更新轨目角色失败')
     }
   }
 
@@ -787,15 +829,19 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         markAsMaster: cueSplitMarkAsMaster.value,
       })
       cueSplitPreview.value = null
+      if (receipt.markedAsMaster) {
+        removeCompletedTrackIssueOptimistically(targetTrackId, 'standalone-whole-disc')
+      }
       const createdMsg = receipt.createdFiles.length > 0
         ? `新生成 ${receipt.createdFiles.length} 首 ${receipt.outputFormat}`
         : `目标目录已有全部 ${receipt.skippedExisting.length} 首分轨`
       const masterMsg = receipt.markedAsMaster ? '，并已将原整轨自动标记为「整轨母带」（保留供录音模块）' : ''
-      actionNotice.value = `「${albumName}」无损分轨完成：${createdMsg}${masterMsg}。`
+      const scanHint = receipt.createdFiles.length > 0 ? '；新分轨已落盘，点击右上角「扫描新歌」即可入库显示' : ''
+      actionNotice.value = `「${albumName}」无损分轨完成：${createdMsg}${masterMsg}${scanHint}。`
       await loadHealth(true)
       options.onMutated?.()
     } catch (err) {
-      actionError.value = err instanceof Error ? err.message : '无损分轨执行失败'
+      actionError.value = formatGovernanceError(err, '无损分轨执行失败')
     } finally {
       cueSplittingTrackId.value = ''
     }
@@ -932,13 +978,20 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       })
       virtualCueTarget.value = null
       virtualCuePlan.value = null
+      if (receipt.markedAsMaster) {
+        removeCompletedTrackIssueOptimistically(plan.trackId, 'uncued-whole-disc')
+      }
+      const createdMsg = receipt.createdFiles.length > 0
+        ? `生成 ${receipt.createdFiles.length} 首 ${receipt.outputFormat}`
+        : `目标目录已有全部 ${receipt.skippedExisting.length} 首分轨`
       const cueNote = receipt.cueFilePath ? '，并已落盘标准 .cue 文件' : ''
       const masterNote = receipt.markedAsMaster ? '，原整轨已自动标为录音母带' : ''
-      actionNotice.value = `虚拟 CUE 无损分轨完成：生成 ${receipt.createdFiles.length} 首 ${receipt.outputFormat}${cueNote}${masterNote}。`
+      const scanHint = receipt.createdFiles.length > 0 ? '；新分轨已落盘，点击右上角「扫描新歌」即可入库显示' : ''
+      actionNotice.value = `虚拟 CUE 无损分轨完成：${createdMsg}${cueNote}${masterNote}${scanHint}。`
       await loadHealth(true)
       options.onMutated?.()
     } catch (err) {
-      actionError.value = err instanceof Error ? err.message : '虚拟 CUE 分轨失败'
+      actionError.value = formatGovernanceError(err, '虚拟 CUE 分轨失败')
     } finally {
       virtualCueApplying.value = false
     }

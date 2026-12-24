@@ -125,6 +125,80 @@ export interface MediaFallbackRecord {
   updatedAt: number;
 }
 
+export interface ReleaseEvidenceRecord {
+  releaseUnitKey: string;
+  rootId: string;
+  relativeDir: string;
+  evidenceFingerprint: string;
+  tocDiscId?: string;
+  cddbDiscId?: string;
+  barcode?: string;
+  catalogNumber?: string;
+  label?: string;
+  mbAlbumId?: string;
+  payloadJson: string;
+  updatedAt: number;
+}
+
+export type ReleaseRecognitionState =
+  | 'exact_edition'
+  | 'release_group'
+  | 'local_curated'
+  | 'conflict_pending'
+  | 'unmatched'
+  | 'independent_local';
+
+export interface ReleaseRecognitionRecord {
+  releaseUnitKey: string;
+  rootId: string;
+  relativeDir: string;
+  displayTitle: string;
+  displayArtist: string;
+  state: ReleaseRecognitionState;
+  evidenceFingerprint: string;
+  primarySource?: string;
+  externalReleaseId?: string;
+  externalGroupId?: string;
+  confidence: number;
+  matchedPayloadJson?: string;
+  candidatesJson?: string;
+  batchId?: string;
+  confirmedByUser: boolean;
+  lastQueryStatus?: string;
+  lastCheckedAt?: number;
+  recordVersion?: number;
+  updatedAt: number;
+}
+
+export interface GovernanceSuppressionRecord {
+  suppressionKey: string;
+  scope: 'release' | 'track' | 'artist';
+  targetId: string;
+  kind: 'recognition' | 'artwork' | 'lyrics' | 'edition' | 'field';
+  valueKey: string;
+  reason?: string;
+  createdAt: number;
+}
+
+export interface RecognitionKeyMappingRecord {
+  skeletonKey: string;
+  targetKey: string;
+  rootId: string;
+  relativeDir: string;
+  memberHash: string;
+  lightweightSig: string;
+  sidecarSig?: string;
+  mappingKind: 'exact' | 'rekeyed' | 'merged' | 'split' | 'mapping_pending';
+  updatedAt: number;
+}
+
+export interface GovernanceRecordingAliasRecord {
+  oldRecordingId: string;
+  canonicalRecordingId: string;
+  reason?: string;
+  createdAt: number;
+}
+
 export function normalizeArtistAliasKey(raw: string): string {
   return raw
     .normalize('NFKC')
@@ -294,6 +368,45 @@ export class LibraryGovernanceStore {
   private readonly db: DatabaseSync;
   private readonly revisionHasTimestamp: boolean;
   private closed = false;
+  private txDepth = 0;
+
+  /**
+   * 嵌套安全事务包装器（外层 BEGIN IMMEDIATE，内层 SAVEPOINT），
+   * 保障换版撤旧、写新批与识别表指针更新处于同一原子事务。
+   */
+  runInTransaction<T>(fn: () => T): T {
+    const depth = this.txDepth;
+    const spName = `mousa_gov_sp_${depth}`;
+    if (depth === 0) {
+      this.db.exec('BEGIN IMMEDIATE');
+    } else {
+      this.db.exec(`SAVEPOINT ${spName}`);
+    }
+    this.txDepth = depth + 1;
+    try {
+      const result = fn();
+      if (depth === 0) {
+        this.db.exec('COMMIT');
+      } else {
+        this.db.exec(`RELEASE SAVEPOINT ${spName}`);
+      }
+      return result;
+    } catch (err) {
+      try {
+        if (depth === 0) {
+          this.db.exec('ROLLBACK');
+        } else {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+          this.db.exec(`RELEASE SAVEPOINT ${spName}`);
+        }
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    } finally {
+      this.txDepth = depth;
+    }
+  }
 
   constructor(readonly dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -485,6 +598,91 @@ export class LibraryGovernanceStore {
         domain TEXT PRIMARY KEY,
         seq INTEGER NOT NULL DEFAULT 0
       ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS governance_release_evidence (
+        release_unit_key TEXT PRIMARY KEY,
+        root_id TEXT NOT NULL,
+        relative_dir TEXT NOT NULL,
+        evidence_fingerprint TEXT NOT NULL,
+        toc_disc_id TEXT,
+        cddb_disc_id TEXT,
+        barcode TEXT,
+        catalog_number TEXT,
+        label TEXT,
+        mb_album_id TEXT,
+        payload_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_relev_root ON governance_release_evidence(root_id, relative_dir);
+      CREATE INDEX IF NOT EXISTS idx_gov_relev_toc ON governance_release_evidence(toc_disc_id);
+      CREATE INDEX IF NOT EXISTS idx_gov_relev_barcode ON governance_release_evidence(barcode);
+
+      CREATE TABLE IF NOT EXISTS governance_release_recognitions (
+        release_unit_key TEXT PRIMARY KEY,
+        root_id TEXT NOT NULL,
+        relative_dir TEXT NOT NULL,
+        display_title TEXT NOT NULL,
+        display_artist TEXT NOT NULL,
+        state TEXT NOT NULL,
+        evidence_fingerprint TEXT NOT NULL,
+        primary_source TEXT,
+        external_release_id TEXT,
+        external_group_id TEXT,
+        confidence REAL NOT NULL DEFAULT 0,
+        matched_payload_json TEXT,
+        candidates_json TEXT,
+        batch_id TEXT,
+        confirmed_by_user INTEGER NOT NULL DEFAULT 0,
+        last_query_status TEXT,
+        last_checked_at INTEGER,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_relrec_state ON governance_release_recognitions(state, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_gov_relrec_root ON governance_release_recognitions(root_id, relative_dir);
+
+      CREATE TABLE IF NOT EXISTS governance_suppressions (
+        suppression_key TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        value_key TEXT NOT NULL,
+        reason TEXT,
+        created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_supp_target ON governance_suppressions(scope, target_id, kind);
+
+      CREATE TABLE IF NOT EXISTS governance_recording_aliases (
+        old_recording_id TEXT PRIMARY KEY,
+        canonical_recording_id TEXT NOT NULL,
+        reason TEXT,
+        created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_recalias_canon ON governance_recording_aliases(canonical_recording_id);
+
+      CREATE TABLE IF NOT EXISTS governance_recognition_key_map (
+        skeleton_key TEXT PRIMARY KEY,
+        target_key TEXT NOT NULL,
+        root_id TEXT NOT NULL,
+        relative_dir TEXT NOT NULL,
+        member_hash TEXT NOT NULL,
+        lightweight_sig TEXT NOT NULL,
+        sidecar_sig TEXT,
+        mapping_kind TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_reckeymap_target ON governance_recognition_key_map(target_key);
+
+      CREATE TABLE IF NOT EXISTS governance_overlay_field_owners (
+        track_id TEXT NOT NULL,
+        field_col TEXT NOT NULL,
+        batch_id TEXT NOT NULL,
+        field_rev INTEGER NOT NULL DEFAULT 1,
+        is_manual INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (track_id, field_col)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_field_owners_batch ON governance_overlay_field_owners(batch_id);
     `);
 
     // 幂等列迁移：兼容已存在的 library-governance.v1.sqlite 升级增加 7.1 双轴流派与母盘关联列
@@ -502,6 +700,17 @@ export class LibraryGovernanceStore {
       if (!colSet.has(colName)) {
         this.db.exec(`ALTER TABLE track_governance_overlay ADD COLUMN ${colName} ${colType};`);
       }
+    }
+    const relRecCols = this.db.prepare('PRAGMA table_info(governance_release_recognitions)').all() as Array<{ name: string }>;
+    const relRecColSet = new Set(relRecCols.map((c) => c.name));
+    if (!relRecColSet.has('last_query_status')) {
+      this.db.exec('ALTER TABLE governance_release_recognitions ADD COLUMN last_query_status TEXT;');
+    }
+    if (!relRecColSet.has('last_checked_at')) {
+      this.db.exec('ALTER TABLE governance_release_recognitions ADD COLUMN last_checked_at INTEGER;');
+    }
+    if (!relRecColSet.has('version')) {
+      this.db.exec('ALTER TABLE governance_release_recognitions ADD COLUMN version INTEGER NOT NULL DEFAULT 1;');
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_gov_overlay_genre ON track_governance_overlay(primary_genre, language);');
   }
@@ -559,7 +768,7 @@ export class LibraryGovernanceStore {
     }
   }
 
-  private bumpRevision(domain: 'overlay' | 'duration' | 'alias' | 'artwork' | 'primary' | 'works' | 'bindings'): void {
+  private bumpRevision(domain: 'overlay' | 'duration' | 'alias' | 'artwork' | 'primary' | 'works' | 'bindings' | 'recognition'): void {
     if (this.revisionHasTimestamp) {
       this.db.prepare(
         'INSERT INTO governance_revisions (domain, seq, updated_at) VALUES (?, 1, ?) ' +
@@ -594,6 +803,37 @@ export class LibraryGovernanceStore {
 
   externalRevision(): number {
     return Number(this.db.prepare('PRAGMA data_version').get()?.data_version);
+  }
+
+  /** 返回影响识别目录结构的 overlay/duration/bindings 修订号（不含 recognition 记录自身写入，供 15 万曲库增量续批复用索引并在隐藏关系变更时立即失效）。 */
+  getRecognitionCatalogRevisions(): string {
+    const rows = this.db
+      .prepare("SELECT domain, seq FROM governance_revisions WHERE domain IN ('overlay', 'duration', 'bindings')")
+      .all() as Array<{ domain: string; seq: number }>;
+    let ov = 0;
+    let dur = 0;
+    let bnd = 0;
+    for (const r of rows) {
+      if (r.domain === 'overlay') ov = Number(r.seq) || 0;
+      else if (r.domain === 'duration') dur = Number(r.seq) || 0;
+      else if (r.domain === 'bindings') bnd = Number(r.seq) || 0;
+    }
+    return `${ov}:${dur}:${bnd}:${this.externalRevision()}`;
+  }
+
+  /** 读取单首曲目被人工显式锁定的字段集合（供 2B 自动规范严格避让人工手改）。 */
+  getManualLockedFields(trackId: string): ReadonlySet<string> {
+    const raw = this.manualValue('metadata', trackId);
+    if (!raw) return new Set();
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return new Set(Object.keys(parsed));
+      }
+    } catch {
+      // ignore malformed manual lock entry
+    }
+    return new Set();
   }
 
   pageDurations(ids: readonly string[]): Map<string, number> {
@@ -745,13 +985,27 @@ export class LibraryGovernanceStore {
         updated_at = excluded.updated_at
     `);
 
+    const selectOwners = this.db.prepare(
+      'SELECT field_col, batch_id, field_rev, is_manual, updated_at FROM governance_overlay_field_owners WHERE track_id = ?',
+    );
+    const upsertOwner = this.db.prepare(`
+      INSERT INTO governance_overlay_field_owners (track_id, field_col, batch_id, field_rev, is_manual, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(track_id, field_col) DO UPDATE SET
+        batch_id = excluded.batch_id,
+        field_rev = excluded.field_rev,
+        is_manual = excluded.is_manual,
+        updated_at = excluded.updated_at
+    `);
+
     const snapshots: Array<{
       trackId: string;
       before: Record<string, unknown> | null;
       touched: Record<string, unknown>;
+      touchedRevs: Record<string, number>;
+      beforeOwners: Record<string, { batchId: string; fieldRev: number; isManual: boolean; updatedAt: number } | null>;
     }> = [];
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.runInTransaction(() => {
       const locks = new Map(this.manualEntries('metadata'));
       for (const original of options.patches) {
         const patch = { ...original };
@@ -810,10 +1064,39 @@ export class LibraryGovernanceStore {
         if (patch.editionLabel !== undefined) touched.edition_label = nextEditionLabel;
 
         if (!manual && fieldNames.length && Object.keys(touched).length===0) continue;
+
+        // 逐字段写入归属与单调递增修订：即使人工确认写回与旧自动批次相同的文本，也产生新的归属修订，防止旧自动批次撤回误覆盖人工值
+        const existingOwnerRows = selectOwners.all(patch.trackId) as Array<{
+          field_col: string;
+          batch_id: string;
+          field_rev: number;
+          is_manual: number;
+          updated_at: number;
+        }>;
+        const ownerByCol = new Map(existingOwnerRows.map((r) => [r.field_col, r]));
+        const touchedRevs: Record<string, number> = {};
+        const beforeOwners: Record<string, { batchId: string; fieldRev: number; isManual: boolean; updatedAt: number } | null> = {};
+        for (const col of Object.keys(touched)) {
+          const prev = ownerByCol.get(col);
+          const nextRev = (prev ? Number(prev.field_rev) : 0) + 1;
+          touchedRevs[col] = nextRev;
+          beforeOwners[col] = prev
+            ? {
+                batchId: prev.batch_id,
+                fieldRev: Number(prev.field_rev),
+                isManual: Number(prev.is_manual) === 1,
+                updatedAt: Number(prev.updated_at),
+              }
+            : null;
+          upsertOwner.run(patch.trackId, col, batchId, nextRev, manual ? 1 : 0, now);
+        }
+
         snapshots.push({
           trackId: patch.trackId,
           before: existing ? { ...existing } : null,
           touched,
+          touchedRevs,
+          beforeOwners,
         });
 
         upsert.run(
@@ -845,11 +1128,7 @@ export class LibraryGovernanceStore {
       `).run(batchId, options.action, options.title, snapshots.length, JSON.stringify(snapshots), now);
       this.setSetting('genre_overlay_revision', batchId);
       this.bumpRevision('overlay');
-      this.db.exec('COMMIT');
-    } catch (err) {
-      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
-      throw err;
-    }
+    });
 
     for (const notify of this.genreObservers) notify(options.patches.map(p=>p.trackId));
     return { batchId, affectedCount: snapshots.length, createdAt: now };
@@ -872,6 +1151,24 @@ export class LibraryGovernanceStore {
     'edition_kind',
     'edition_label',
   ] as const;
+
+  private static readonly OVERLAY_COL_TO_LOCK_FIELD: Readonly<Record<string, string>> = {
+    role: 'role',
+    title: 'title',
+    artist: 'artist',
+    canonical_artist: 'canonicalArtist',
+    album: 'album',
+    year: 'year',
+    language: 'language',
+    region: 'region',
+    primary_genre: 'primaryGenre',
+    sub_genres_json: 'subGenres',
+    genre_confidence: 'genreConfidence',
+    genre_source: 'genreSource',
+    linked_master_asset_id: 'linkedMasterAssetId',
+    edition_kind: 'editionKind',
+    edition_label: 'editionLabel',
+  };
 
   private static defaultValueForOverlayColumn(col: string): unknown {
     return col === 'role' ? 'playable_track' : null;
@@ -915,22 +1212,26 @@ export class LibraryGovernanceStore {
       nextRow?: Record<string, unknown>;
       revertedFields: string[];
       preservedConflictFields: string[];
+      ownerRestores?: Record<string, { batchId: string; fieldRev: number; isManual: boolean; updatedAt: number } | null>;
     }>;
   } {
     const row = this.db.prepare(
-      'SELECT snapshot_json, created_at, reverted_at FROM governance_batches WHERE batch_id = ?',
-    ).get(batchId) as { snapshot_json: string; created_at: number; reverted_at: number | null } | undefined;
+      'SELECT action, snapshot_json, created_at, reverted_at FROM governance_batches WHERE batch_id = ?',
+    ).get(batchId) as { action: string; snapshot_json: string; created_at: number; reverted_at: number | null } | undefined;
     if (!row) {
       return { found: false, alreadyReverted: false, plans: [] };
     }
     if (row.reverted_at !== null) {
       return { found: true, alreadyReverted: true, plans: [] };
     }
+    const isBatchManual = row.action === 'manual-edit' || row.action.startsWith('manual');
 
     const snapshots = JSON.parse(row.snapshot_json) as Array<{
       trackId: string;
       before: Record<string, unknown> | null;
       touched?: Record<string, unknown>;
+      touchedRevs?: Record<string, number>;
+      beforeOwners?: Record<string, { batchId: string; fieldRev: number; isManual: boolean; updatedAt: number } | null>;
     }>;
     const hasLegacyWithoutTouched = snapshots.some(s => !s.touched);
     const legacyAfterMap = hasLegacyWithoutTouched
@@ -938,12 +1239,16 @@ export class LibraryGovernanceStore {
       : null;
 
     const selectCurrent = this.db.prepare('SELECT * FROM track_governance_overlay WHERE track_id = ?');
+    const selectOwners = this.db.prepare(
+      'SELECT field_col, batch_id, field_rev, is_manual, updated_at FROM governance_overlay_field_owners WHERE track_id = ?',
+    );
     const plans: Array<{
       trackId: string;
       action: 'delete' | 'update' | 'skip';
       nextRow?: Record<string, unknown>;
       revertedFields: string[];
       preservedConflictFields: string[];
+      ownerRestores?: Record<string, { batchId: string; fieldRev: number; isManual: boolean; updatedAt: number } | null>;
     }> = [];
 
     for (const snap of snapshots) {
@@ -953,10 +1258,23 @@ export class LibraryGovernanceStore {
         continue;
       }
 
-      // 确定本批次实际修改过的字段及写入值（新批次直接读取 touched；旧批次若无后续写入可整行回滚，有后续写入则从下一批次 before 反推）
+      const liveOwnerRows = selectOwners.all(snap.trackId) as Array<{
+        field_col: string;
+        batch_id: string;
+        field_rev: number;
+        is_manual: number;
+        updated_at: number;
+      }>;
+      const liveOwners = new Map(liveOwnerRows.map((r) => [r.field_col, r]));
+      const manualLocks = this.getManualLockedFields(snap.trackId);
+
+      // 确定本批次实际修改过的字段及写入值（新批次直接读取 touched；旧批次若无后续写入且无人工锁可整行回滚，否则逐字段核验归属）
       let effectiveTouched: Record<string, unknown> | null = snap.touched ? { ...snap.touched } : null;
       if (!effectiveTouched) {
-        if (current.batch_id === batchId) {
+        const hasNewerOwnerOrLock =
+          (!isBatchManual && manualLocks.size > 0) ||
+          liveOwnerRows.some((o) => o.batch_id !== batchId);
+        if (current.batch_id === batchId && !hasNewerOwnerOrLock) {
           // 该行没有被后续任何批次或手工覆盖：整行安全回退
           if (!snap.before) {
             plans.push({
@@ -976,7 +1294,7 @@ export class LibraryGovernanceStore {
           }
           continue;
         }
-        const inferredAfter = legacyAfterMap?.get(snap.trackId);
+        const inferredAfter = legacyAfterMap?.get(snap.trackId) ?? (current.batch_id === batchId ? current : undefined);
         if (inferredAfter) {
           effectiveTouched = {};
           for (const col of LibraryGovernanceStore.OVERLAY_DATA_COLUMNS) {
@@ -1001,19 +1319,35 @@ export class LibraryGovernanceStore {
       const merged: Record<string, unknown> = { ...current };
       const revertedFields: string[] = [];
       const preservedConflictFields: string[] = [];
+      const ownerRestores: Record<string, { batchId: string; fieldRev: number; isManual: boolean; updatedAt: number } | null> = {};
 
       for (const col of LibraryGovernanceStore.OVERLAY_DATA_COLUMNS) {
         if (!Object.prototype.hasOwnProperty.call(effectiveTouched, col)) continue;
         const writtenVal = effectiveTouched[col];
         const liveVal = current[col] ?? LibraryGovernanceStore.defaultValueForOverlayColumn(col);
         const normalizedWritten = writtenVal ?? LibraryGovernanceStore.defaultValueForOverlayColumn(col);
-        if (LibraryGovernanceStore.sameColumnValue(liveVal, normalizedWritten)) {
+        const liveOwner = liveOwners.get(col);
+        const lockField = LibraryGovernanceStore.OVERLAY_COL_TO_LOCK_FIELD[col] ?? col;
+        const hasManualLock = !isBatchManual && (manualLocks.has('*') || manualLocks.has(lockField));
+        const expectedRev = snap.touchedRevs?.[col];
+
+        // 字段级归属校验（R6 #01）：
+        // 1. 若存在归属记录，必须为同一批次、相同递增修订且未被人工锁接管；
+        // 2. 若为旧库无归属记录且为自动批次，只要该字段已存在人工锁即保守跳过，绝不覆盖同值人工确认。
+        const ownedByThisBatch = liveOwner
+          ? liveOwner.batch_id === batchId &&
+            (expectedRev === undefined || Number(liveOwner.field_rev) === expectedRev) &&
+            !hasManualLock
+          : !hasManualLock;
+
+        if (ownedByThisBatch && LibraryGovernanceStore.sameColumnValue(liveVal, normalizedWritten)) {
           merged[col] = snap.before
             ? (snap.before[col] ?? LibraryGovernanceStore.defaultValueForOverlayColumn(col))
             : LibraryGovernanceStore.defaultValueForOverlayColumn(col);
           revertedFields.push(col);
+          ownerRestores[col] = snap.beforeOwners?.[col] ?? null;
         } else {
-          // 该字段后续又被手工或新批次修改过：保留最新值，不覆盖冲突字段（GV01）
+          // 该字段后续又被手工（哪怕改回同值）或新批次接管：保留最新归属，绝不回滚覆盖
           preservedConflictFields.push(col);
         }
       }
@@ -1028,11 +1362,11 @@ export class LibraryGovernanceStore {
         continue;
       }
 
-      // 若原无覆盖行，且合并后所有业务字段均已回归默认空值，则干净删除覆盖行；只要保留了任何后续编辑字段就必须保留该行
+      // 若原无覆盖行，且合并后所有业务字段均已回归默认空值，且不存在任何保留的后续人工归属，才干净删除覆盖行
       const isAllEmptyDefault = LibraryGovernanceStore.OVERLAY_DATA_COLUMNS.every(col =>
         LibraryGovernanceStore.sameColumnValue(merged[col], LibraryGovernanceStore.defaultValueForOverlayColumn(col)),
       );
-      if (!snap.before && isAllEmptyDefault) {
+      if (!snap.before && isAllEmptyDefault && preservedConflictFields.length === 0) {
         plans.push({
           trackId: snap.trackId,
           action: 'delete',
@@ -1052,6 +1386,7 @@ export class LibraryGovernanceStore {
           nextRow: merged,
           revertedFields,
           preservedConflictFields,
+          ownerRestores,
         });
       }
     }
@@ -1093,6 +1428,17 @@ export class LibraryGovernanceStore {
       return { batchId, revertedCount: 0 };
     }
     const del = this.db.prepare('DELETE FROM track_governance_overlay WHERE track_id = ?');
+    const delTrackOwners = this.db.prepare('DELETE FROM governance_overlay_field_owners WHERE track_id = ?');
+    const delColOwner = this.db.prepare('DELETE FROM governance_overlay_field_owners WHERE track_id = ? AND field_col = ?');
+    const restoreOwner = this.db.prepare(`
+      INSERT INTO governance_overlay_field_owners (track_id, field_col, batch_id, field_rev, is_manual, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(track_id, field_col) DO UPDATE SET
+        batch_id = excluded.batch_id,
+        field_rev = excluded.field_rev,
+        is_manual = excluded.is_manual,
+        updated_at = excluded.updated_at
+    `);
     const restore = this.db.prepare(`
       INSERT OR REPLACE INTO track_governance_overlay (
         track_id, role, title, artist, canonical_artist, album, year,
@@ -1103,8 +1449,7 @@ export class LibraryGovernanceStore {
     const now = Date.now();
     let revertedCount = 0;
     let preservedConflictCount = 0;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.runInTransaction(() => {
       for (const item of planned.plans) {
         if (item.preservedConflictFields.length > 0) {
           preservedConflictCount += 1;
@@ -1112,6 +1457,7 @@ export class LibraryGovernanceStore {
         if (item.action === 'skip') continue;
         if (item.action === 'delete') {
           del.run(item.trackId);
+          delTrackOwners.run(item.trackId);
           revertedCount += 1;
         } else if (item.nextRow) {
           const b = item.nextRow;
@@ -1137,10 +1483,93 @@ export class LibraryGovernanceStore {
             (b.batch_id as string | null) ?? null,
             typeof b.updated_at === 'number' ? b.updated_at : now,
           );
+          for (const col of item.revertedFields) {
+            const prevOwner = item.ownerRestores?.[col];
+            if (prevOwner) {
+              restoreOwner.run(
+                item.trackId,
+                col,
+                prevOwner.batchId,
+                prevOwner.fieldRev,
+                prevOwner.isManual ? 1 : 0,
+                prevOwner.updatedAt,
+              );
+            } else {
+              delColOwner.run(item.trackId, col);
+            }
+          }
           revertedCount += 1;
         }
       }
       this.db.prepare('UPDATE governance_batches SET reverted_at = ? WHERE batch_id = ?').run(now, batchId);
+      // 同步回收发行识别台账中对该单批（含借用批次）的引用，保留已确认主版次身份，避免悬挂 batch_id
+      const refRows = this.db
+        .prepare(
+          `SELECT release_unit_key, batch_id, candidates_json, version, updated_at
+           FROM governance_release_recognitions
+           WHERE batch_id = ? OR candidates_json LIKE ?`,
+        )
+        .all(batchId, `%${batchId}%`) as Array<{
+          release_unit_key: string;
+          batch_id: string | null;
+          candidates_json: string | null;
+          version: number | null;
+          updated_at: number;
+        }>;
+      if (refRows.length > 0) {
+        const updateRef = this.db.prepare(
+          `UPDATE governance_release_recognitions
+           SET batch_id = ?, candidates_json = ?, version = ?, updated_at = ?
+           WHERE release_unit_key = ?`,
+        );
+        let touchedRec = false;
+        for (const rr of refRows) {
+          let meta: Record<string, unknown> = {};
+          let parsedOk = false;
+          if (rr.candidates_json) {
+            try {
+              const p = JSON.parse(rr.candidates_json);
+              if (p && typeof p === 'object' && !Array.isArray(p)) {
+                meta = { ...(p as Record<string, unknown>) };
+                parsedOk = true;
+              }
+            } catch {
+              // ignore malformed JSON
+            }
+          }
+          const origApplied = Array.isArray(meta.appliedBatchIds)
+            ? (meta.appliedBatchIds as unknown[]).filter((x): x is string => typeof x === 'string')
+            : [];
+          const nextApplied = origApplied.filter((id) => id !== batchId);
+          const origBorrowed = Array.isArray(meta.borrowedBatches)
+            ? (meta.borrowedBatches as Array<Record<string, unknown>>)
+            : [];
+          const nextBorrowed = origBorrowed.filter((b) => b?.batchId !== batchId);
+          const matchesBatchCol = rr.batch_id === batchId;
+          const changedMeta = nextApplied.length !== origApplied.length || nextBorrowed.length !== origBorrowed.length;
+          if (!matchesBatchCol && !changedMeta) continue;
+          if (parsedOk) {
+            if (nextApplied.length > 0) meta.appliedBatchIds = nextApplied;
+            else delete meta.appliedBatchIds;
+            if (nextBorrowed.length > 0) meta.borrowedBatches = nextBorrowed;
+            else delete meta.borrowedBatches;
+          }
+          const nextBatchId = matchesBatchCol
+            ? (nextApplied.length > 0 ? nextApplied[nextApplied.length - 1]! : null)
+            : rr.batch_id;
+          const nextVer = Number(rr.version ?? 1) + 1;
+          const nextTs = Math.max(now, Number(rr.updated_at ?? 0) + 1);
+          updateRef.run(
+            nextBatchId,
+            parsedOk ? JSON.stringify(meta) : rr.candidates_json,
+            nextVer,
+            nextTs,
+            rr.release_unit_key,
+          );
+          touchedRec = true;
+        }
+        if (touchedRec) this.bumpRevision('recognition');
+      }
       this.setSetting('genre_overlay_revision', randomUUID());
       if (revertedCount > 0) {
         for (const [key, raw] of this.manualEntries('metadata')) {
@@ -1149,11 +1578,7 @@ export class LibraryGovernanceStore {
         }
         this.bumpRevision('overlay');
       }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
-      throw err;
-    }
+    });
     for (const notify of this.genreObservers) notify(planned.plans.map(p=>p.trackId));
     return {
       batchId,
@@ -1499,6 +1924,11 @@ export class LibraryGovernanceStore {
     `).run(key, value, Date.now());
   }
 
+  deleteSetting(key: string): boolean {
+    const res = this.db.prepare('DELETE FROM governance_settings WHERE key = ?').run(key);
+    return Number(res.changes ?? 0) > 0;
+  }
+
   upsertLyricsOverride(rec: LyricsOverrideRecord, manual = false): void {
     this.saveChoice('lyrics',rec.trackId,manual,()=> {
     this.db.prepare(`
@@ -1600,6 +2030,7 @@ export class LibraryGovernanceStore {
 
   private bindingsRevision?: ReturnType<DatabaseSync['prepare']>;
   private suppressedTracks?: { revision: number; ids: ReadonlySet<string> };
+  private mirrorTracks?: { revision: number; ids: ReadonlySet<string> };
 
   /** 推荐只需排除不可见音源。按治理修订复用结果，不为每次点查读取全表或解析所有曲目的附加资料。 */
   getSuppressedTrackIds(): ReadonlySet<string> {
@@ -1617,6 +2048,21 @@ export class LibraryGovernanceStore {
       if (entry.trackId === id && entry.sourceRole === 'manual_hidden') ids.add(id);
     }
     this.suppressedTracks = { revision, ids };
+    return ids;
+  }
+
+  /** 同源整轨镜像（whole_disc_mirror）：独立于已隐藏集合统计，同样不得进入发行识别可写目标。 */
+  getExcludedMirrorTrackIds(): ReadonlySet<string> {
+    this.bindingsRevision ??= this.db.prepare("SELECT seq FROM governance_revisions WHERE domain = 'bindings'");
+    const revision = Number(this.bindingsRevision.get()?.seq ?? 0);
+    if (this.mirrorTracks?.revision === revision) return this.mirrorTracks.ids;
+    const ids = new Set<string>();
+    const rows = this.db.prepare(`
+      SELECT track_id FROM governance_track_source_bindings
+      WHERE source_role = 'whole_disc_mirror'
+    `).iterate();
+    for (const row of rows) ids.add(String(row.track_id));
+    this.mirrorTracks = { revision, ids };
     return ids;
   }
 
@@ -1970,5 +2416,465 @@ export class LibraryGovernanceStore {
       ...(typeof r.batch_id === 'string' ? { batchId: r.batch_id } : {}),
       updatedAt: Number(r.updated_at ?? 0),
     }));
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 0/1 · 硬证据快照、发行识别状态机、撤销抑制表与录音别名表
+  // -------------------------------------------------------------------------
+
+  upsertReleaseEvidence(entry: ReleaseEvidenceRecord): void {
+    this.db.prepare(`
+      INSERT INTO governance_release_evidence (
+        release_unit_key, root_id, relative_dir, evidence_fingerprint,
+        toc_disc_id, cddb_disc_id, barcode, catalog_number, label, mb_album_id,
+        payload_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(release_unit_key) DO UPDATE SET
+        root_id = excluded.root_id,
+        relative_dir = excluded.relative_dir,
+        evidence_fingerprint = excluded.evidence_fingerprint,
+        toc_disc_id = excluded.toc_disc_id,
+        cddb_disc_id = excluded.cddb_disc_id,
+        barcode = excluded.barcode,
+        catalog_number = excluded.catalog_number,
+        label = excluded.label,
+        mb_album_id = excluded.mb_album_id,
+        payload_json = excluded.payload_json,
+        updated_at = excluded.updated_at
+    `).run(
+      entry.releaseUnitKey,
+      entry.rootId,
+      entry.relativeDir,
+      entry.evidenceFingerprint,
+      entry.tocDiscId ?? null,
+      entry.cddbDiscId ?? null,
+      entry.barcode ?? null,
+      entry.catalogNumber ?? null,
+      entry.label ?? null,
+      entry.mbAlbumId ?? null,
+      entry.payloadJson,
+      entry.updatedAt,
+    );
+  }
+
+  getReleaseEvidence(releaseUnitKey: string): ReleaseEvidenceRecord | undefined {
+    const r = this.db.prepare('SELECT * FROM governance_release_evidence WHERE release_unit_key = ?').get(releaseUnitKey) as Record<string, unknown> | undefined;
+    if (!r) return undefined;
+    return {
+      releaseUnitKey: String(r.release_unit_key),
+      rootId: String(r.root_id),
+      relativeDir: String(r.relative_dir),
+      evidenceFingerprint: String(r.evidence_fingerprint),
+      ...(typeof r.toc_disc_id === 'string' ? { tocDiscId: r.toc_disc_id } : {}),
+      ...(typeof r.cddb_disc_id === 'string' ? { cddbDiscId: r.cddb_disc_id } : {}),
+      ...(typeof r.barcode === 'string' ? { barcode: r.barcode } : {}),
+      ...(typeof r.catalog_number === 'string' ? { catalogNumber: r.catalog_number } : {}),
+      ...(typeof r.label === 'string' ? { label: r.label } : {}),
+      ...(typeof r.mb_album_id === 'string' ? { mbAlbumId: r.mb_album_id } : {}),
+      payloadJson: String(r.payload_json),
+      updatedAt: Number(r.updated_at ?? 0),
+    };
+  }
+
+  upsertReleaseRecognition(entry: ReleaseRecognitionRecord): void {
+    const prev = this.db
+      .prepare('SELECT version, updated_at FROM governance_release_recognitions WHERE release_unit_key = ?')
+      .get(entry.releaseUnitKey) as { version?: number; updated_at?: number } | undefined;
+    // 严格单调递增 version 与 updated_at：即使同毫秒内并发/快速连续修改，乐观并发校验也能 100% 识别旧快照！
+    const nextVersion = prev ? Number(prev.version ?? 1) + 1 : 1;
+    const nextUpdatedAt = prev ? Math.max(entry.updatedAt, Number(prev.updated_at ?? 0) + 1) : entry.updatedAt;
+    this.db.prepare(`
+      INSERT INTO governance_release_recognitions (
+        release_unit_key, root_id, relative_dir, display_title, display_artist,
+        state, evidence_fingerprint, primary_source, external_release_id, external_group_id,
+        confidence, matched_payload_json, candidates_json, batch_id, confirmed_by_user,
+        last_query_status, last_checked_at, version, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(release_unit_key) DO UPDATE SET
+        root_id = excluded.root_id,
+        relative_dir = excluded.relative_dir,
+        display_title = excluded.display_title,
+        display_artist = excluded.display_artist,
+        state = excluded.state,
+        evidence_fingerprint = excluded.evidence_fingerprint,
+        primary_source = excluded.primary_source,
+        external_release_id = excluded.external_release_id,
+        external_group_id = excluded.external_group_id,
+        confidence = excluded.confidence,
+        matched_payload_json = excluded.matched_payload_json,
+        candidates_json = excluded.candidates_json,
+        batch_id = excluded.batch_id,
+        confirmed_by_user = excluded.confirmed_by_user,
+        last_query_status = excluded.last_query_status,
+        last_checked_at = excluded.last_checked_at,
+        version = excluded.version,
+        updated_at = excluded.updated_at
+    `).run(
+      entry.releaseUnitKey,
+      entry.rootId,
+      entry.relativeDir,
+      entry.displayTitle,
+      entry.displayArtist,
+      entry.state,
+      entry.evidenceFingerprint,
+      entry.primarySource ?? null,
+      entry.externalReleaseId ?? null,
+      entry.externalGroupId ?? null,
+      entry.confidence,
+      entry.matchedPayloadJson ?? null,
+      entry.candidatesJson ?? null,
+      entry.batchId ?? null,
+      entry.confirmedByUser ? 1 : 0,
+      entry.lastQueryStatus ?? null,
+      entry.lastCheckedAt ?? null,
+      nextVersion,
+      nextUpdatedAt,
+    );
+    this.bumpRevision('recognition');
+  }
+
+  getReleaseRecognition(releaseUnitKey: string): ReleaseRecognitionRecord | undefined {
+    const r = this.db.prepare('SELECT * FROM governance_release_recognitions WHERE release_unit_key = ?').get(releaseUnitKey) as Record<string, unknown> | undefined;
+    return r ? this.mapReleaseRecognitionRow(r) : undefined;
+  }
+
+  listReleaseRecognitions(input: {
+    state?: ReleaseRecognitionState | 'all';
+    offset?: number;
+    limit?: number;
+    query?: string;
+    activeUnitDirKeys?: ReadonlySet<string>;
+  } = {}): { total: number; items: ReleaseRecognitionRecord[]; counts: Record<ReleaseRecognitionState, number> } {
+    const counts: Record<ReleaseRecognitionState, number> = {
+      exact_edition: 0,
+      release_group: 0,
+      local_curated: 0,
+      conflict_pending: 0,
+      unmatched: 0,
+      independent_local: 0,
+    };
+    const activeDirs = input.activeUnitDirKeys;
+    if (activeDirs) {
+      const q = input.query?.trim().toLowerCase();
+      const allRows = this.db
+        .prepare('SELECT * FROM governance_release_recognitions ORDER BY updated_at DESC, release_unit_key ASC')
+        .all() as Array<Record<string, unknown>>;
+      const matched: ReleaseRecognitionRecord[] = [];
+      for (const r of allRows) {
+        const key = `${String(r.root_id)}\0${String(r.relative_dir)}`;
+        if (!activeDirs.has(key)) continue;
+        const st = String(r.state) as ReleaseRecognitionState;
+        if (st in counts) counts[st] += 1;
+        if (input.state && input.state !== 'all' && st !== input.state) continue;
+        if (q) {
+          const hay = `${String(r.display_title ?? '')}\0${String(r.display_artist ?? '')}\0${String(r.relative_dir ?? '')}`.toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        matched.push(this.mapReleaseRecognitionRow(r));
+      }
+      const offset = Math.max(0, Math.floor(input.offset ?? 0));
+      const limit = Math.min(200, Math.max(1, Math.floor(input.limit ?? 50)));
+      return {
+        total: matched.length,
+        items: matched.slice(offset, offset + limit),
+        counts,
+      };
+    }
+
+    for (const row of this.db.prepare('SELECT state, COUNT(*) AS cnt FROM governance_release_recognitions GROUP BY state').all() as Array<{ state: string; cnt: number }>) {
+      if (row.state in counts) {
+        counts[row.state as ReleaseRecognitionState] = Number(row.cnt);
+      }
+    }
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (input.state && input.state !== 'all') {
+      where.push('state = ?');
+      params.push(input.state);
+    }
+    const q = input.query?.trim().toLowerCase();
+    if (q) {
+      where.push('(LOWER(display_title) LIKE ? OR LOWER(display_artist) LIKE ? OR LOWER(relative_dir) LIKE ?)');
+      const pat = `%${q}%`;
+      params.push(pat, pat, pat);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const total = Number(
+      (this.db.prepare(`SELECT COUNT(*) AS cnt FROM governance_release_recognitions ${whereSql}`).get(...params) as { cnt?: number })?.cnt ?? 0,
+    );
+    const offset = Math.max(0, Math.floor(input.offset ?? 0));
+    const limit = Math.min(200, Math.max(1, Math.floor(input.limit ?? 50)));
+    const rows = this.db
+      .prepare(`SELECT * FROM governance_release_recognitions ${whereSql} ORDER BY updated_at DESC, release_unit_key ASC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as Array<Record<string, unknown>>;
+    return {
+      total,
+      items: rows.map((r) => this.mapReleaseRecognitionRow(r)),
+      counts,
+    };
+  }
+
+  deleteReleaseRecognition(releaseUnitKey: string): boolean {
+    const res = this.db.prepare('DELETE FROM governance_release_recognitions WHERE release_unit_key = ?').run(releaseUnitKey);
+    if (Number(res.changes ?? 0) > 0) {
+      this.bumpRevision('recognition');
+      return true;
+    }
+    return false;
+  }
+
+  private mapReleaseRecognitionRow(r: Record<string, unknown>): ReleaseRecognitionRecord {
+    return {
+      releaseUnitKey: String(r.release_unit_key),
+      rootId: String(r.root_id),
+      relativeDir: String(r.relative_dir),
+      displayTitle: String(r.display_title),
+      displayArtist: String(r.display_artist),
+      state: String(r.state) as ReleaseRecognitionState,
+      evidenceFingerprint: String(r.evidence_fingerprint),
+      ...(typeof r.primary_source === 'string' ? { primarySource: r.primary_source } : {}),
+      ...(typeof r.external_release_id === 'string' ? { externalReleaseId: r.external_release_id } : {}),
+      ...(typeof r.external_group_id === 'string' ? { externalGroupId: r.external_group_id } : {}),
+      confidence: Number(r.confidence ?? 0),
+      ...(typeof r.matched_payload_json === 'string' ? { matchedPayloadJson: r.matched_payload_json } : {}),
+      ...(typeof r.candidates_json === 'string' ? { candidatesJson: r.candidates_json } : {}),
+      ...(typeof r.batch_id === 'string' ? { batchId: r.batch_id } : {}),
+      confirmedByUser: Number(r.confirmed_by_user) === 1,
+      ...(typeof r.last_query_status === 'string' ? { lastQueryStatus: r.last_query_status } : {}),
+      ...(typeof r.last_checked_at === 'number' ? { lastCheckedAt: r.last_checked_at } : {}),
+      recordVersion: Number(r.version ?? 1),
+      updatedAt: Number(r.updated_at ?? 0),
+    };
+  }
+
+  addSuppression(entry: GovernanceSuppressionRecord): void {
+    this.db.prepare(`
+      INSERT OR REPLACE INTO governance_suppressions (
+        suppression_key, scope, target_id, kind, value_key, reason, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      entry.suppressionKey,
+      entry.scope,
+      entry.targetId,
+      entry.kind,
+      entry.valueKey,
+      entry.reason ?? null,
+      entry.createdAt,
+    );
+    this.bumpRevision('recognition');
+  }
+
+  removeSuppression(suppressionKey: string): boolean {
+    const res = this.db.prepare('DELETE FROM governance_suppressions WHERE suppression_key = ?').run(suppressionKey);
+    if (Number(res.changes ?? 0) > 0) {
+      this.bumpRevision('recognition');
+      return true;
+    }
+    return false;
+  }
+
+  hasSuppression(suppressionKey: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM governance_suppressions WHERE suppression_key = ?').get(suppressionKey));
+  }
+
+  listSuppressions(scope?: GovernanceSuppressionRecord['scope'], targetId?: string): GovernanceSuppressionRecord[] {
+    const rows = (scope && targetId
+      ? this.db.prepare('SELECT * FROM governance_suppressions WHERE scope = ? AND target_id = ? ORDER BY created_at DESC').all(scope, targetId)
+      : scope
+        ? this.db.prepare('SELECT * FROM governance_suppressions WHERE scope = ? ORDER BY created_at DESC').all(scope)
+        : this.db.prepare('SELECT * FROM governance_suppressions ORDER BY created_at DESC').all()) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      suppressionKey: String(r.suppression_key),
+      scope: String(r.scope) as GovernanceSuppressionRecord['scope'],
+      targetId: String(r.target_id),
+      kind: String(r.kind) as GovernanceSuppressionRecord['kind'],
+      valueKey: String(r.value_key),
+      ...(typeof r.reason === 'string' ? { reason: r.reason } : {}),
+      createdAt: Number(r.created_at ?? 0),
+    }));
+  }
+
+  getSuppressionKeySet(scope?: GovernanceSuppressionRecord['scope'], targetId?: string): Set<string> {
+    return new Set(this.listSuppressions(scope, targetId).map((s) => s.suppressionKey));
+  }
+
+  upsertRecordingAlias(entry: GovernanceRecordingAliasRecord): void {
+    if (!entry.oldRecordingId || !entry.canonicalRecordingId || entry.oldRecordingId === entry.canonicalRecordingId) {
+      return;
+    }
+    this.db.prepare(`
+      INSERT INTO governance_recording_aliases (old_recording_id, canonical_recording_id, reason, created_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(old_recording_id) DO UPDATE SET
+        canonical_recording_id = excluded.canonical_recording_id,
+        reason = excluded.reason,
+        created_at = excluded.created_at
+    `).run(entry.oldRecordingId, entry.canonicalRecordingId, entry.reason ?? null, entry.createdAt);
+  }
+
+  resolveRecordingAlias(recordingId: string): string {
+    const r = this.db.prepare('SELECT canonical_recording_id FROM governance_recording_aliases WHERE old_recording_id = ?').get(recordingId) as
+      | { canonical_recording_id?: string }
+      | undefined;
+    return typeof r?.canonical_recording_id === 'string' && r.canonical_recording_id ? r.canonical_recording_id : recordingId;
+  }
+
+  upsertRecognitionKeyMapping(entry: RecognitionKeyMappingRecord): void {
+    this.db.prepare(`
+      INSERT INTO governance_recognition_key_map (
+        skeleton_key, target_key, root_id, relative_dir, member_hash,
+        lightweight_sig, sidecar_sig, mapping_kind, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(skeleton_key) DO UPDATE SET
+        target_key = excluded.target_key,
+        root_id = excluded.root_id,
+        relative_dir = excluded.relative_dir,
+        member_hash = excluded.member_hash,
+        lightweight_sig = excluded.lightweight_sig,
+        sidecar_sig = excluded.sidecar_sig,
+        mapping_kind = excluded.mapping_kind,
+        updated_at = excluded.updated_at
+    `).run(
+      entry.skeletonKey,
+      entry.targetKey,
+      entry.rootId,
+      entry.relativeDir,
+      entry.memberHash,
+      entry.lightweightSig,
+      entry.sidecarSig ?? null,
+      entry.mappingKind,
+      entry.updatedAt,
+    );
+  }
+
+  getRecognitionKeyMapping(skeletonKey: string): RecognitionKeyMappingRecord | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM governance_recognition_key_map WHERE skeleton_key = ?')
+      .get(skeletonKey) as Record<string, unknown> | undefined;
+    if (!r) return undefined;
+    return {
+      skeletonKey: String(r.skeleton_key),
+      targetKey: String(r.target_key),
+      rootId: String(r.root_id),
+      relativeDir: String(r.relative_dir),
+      memberHash: String(r.member_hash),
+      lightweightSig: String(r.lightweight_sig),
+      ...(typeof r.sidecar_sig === 'string' ? { sidecarSig: r.sidecar_sig } : {}),
+      mappingKind: String(r.mapping_kind) as RecognitionKeyMappingRecord['mappingKind'],
+      updatedAt: Number(r.updated_at ?? 0),
+    };
+  }
+
+  listRecognitionKeyMappingsForTarget(targetKey: string): RecognitionKeyMappingRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM governance_recognition_key_map WHERE target_key = ? ORDER BY skeleton_key ASC')
+      .all(targetKey) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      skeletonKey: String(r.skeleton_key),
+      targetKey: String(r.target_key),
+      rootId: String(r.root_id),
+      relativeDir: String(r.relative_dir),
+      memberHash: String(r.member_hash),
+      lightweightSig: String(r.lightweight_sig),
+      ...(typeof r.sidecar_sig === 'string' ? { sidecarSig: r.sidecar_sig } : {}),
+      mappingKind: String(r.mapping_kind) as RecognitionKeyMappingRecord['mappingKind'],
+      updatedAt: Number(r.updated_at ?? 0),
+    }));
+  }
+
+  deleteRecognitionKeyMappingsForTarget(targetKey: string): number {
+    const res = this.db.prepare('DELETE FROM governance_recognition_key_map WHERE target_key = ? OR skeleton_key = ?').run(targetKey, targetKey);
+    return Number(res.changes ?? 0);
+  }
+
+  getRecognitionSummaryCounts(activeUnitDirKeys?: ReadonlySet<string>): {
+    counts: Record<ReleaseRecognitionState, number>;
+    activeCounts?: Record<ReleaseRecognitionState, number>;
+    retryPending: number;
+    activeCheckedTotal?: number;
+    activeExactEdition?: number;
+    activeConflictPending?: number;
+    archivedOrHiddenCount?: number;
+  } {
+    const counts: Record<ReleaseRecognitionState, number> = {
+      exact_edition: 0,
+      release_group: 0,
+      local_curated: 0,
+      conflict_pending: 0,
+      unmatched: 0,
+      independent_local: 0,
+    };
+    const activeCounts: Record<ReleaseRecognitionState, number> = {
+      exact_edition: 0,
+      release_group: 0,
+      local_curated: 0,
+      conflict_pending: 0,
+      unmatched: 0,
+      independent_local: 0,
+    };
+    let activeCheckedTotal = 0;
+    let activeExactEdition = 0;
+    let activeConflictPending = 0;
+    let archivedOrHiddenCount = 0;
+    let retryPending = 0;
+    const isRetryStatus = (s: unknown): boolean =>
+      s === 'rate_limited' || s === 'unavailable' || s === 'partial_failed' || s === 'auth_error';
+
+    if (activeUnitDirKeys) {
+      for (const row of this.db
+        .prepare(
+          'SELECT root_id, relative_dir, state, confirmed_by_user, last_query_status FROM governance_release_recognitions',
+        )
+        .all() as Array<{
+          root_id: string;
+          relative_dir: string;
+          state: string;
+          confirmed_by_user: number;
+          last_query_status: string | null;
+        }>) {
+        if (row.state in counts) {
+          counts[row.state as ReleaseRecognitionState] += 1;
+        }
+        const key = `${row.root_id}\0${row.relative_dir}`;
+        if (activeUnitDirKeys.has(key)) {
+          if (row.state in activeCounts) {
+            activeCounts[row.state as ReleaseRecognitionState] += 1;
+          }
+          activeCheckedTotal += 1;
+          if (row.state === 'exact_edition') activeExactEdition += 1;
+          if (row.state === 'conflict_pending') activeConflictPending += 1;
+          if (Number(row.confirmed_by_user) === 0 && row.state !== 'independent_local' && isRetryStatus(row.last_query_status)) {
+            retryPending += 1;
+          }
+        } else {
+          archivedOrHiddenCount += 1;
+        }
+      }
+    } else {
+      for (const row of this.db.prepare('SELECT state, COUNT(*) AS cnt FROM governance_release_recognitions GROUP BY state').all() as Array<{ state: string; cnt: number }>) {
+        if (row.state in counts) {
+          counts[row.state as ReleaseRecognitionState] = Number(row.cnt);
+        }
+      }
+      const retryRow = this.db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM governance_release_recognitions WHERE confirmed_by_user = 0 AND state != 'independent_local' AND last_query_status IN ('rate_limited', 'unavailable', 'partial_failed', 'auth_error')",
+        )
+        .get() as { cnt?: number } | undefined;
+      retryPending = Number(retryRow?.cnt ?? 0);
+    }
+    return {
+      counts,
+      retryPending,
+      ...(activeUnitDirKeys
+        ? {
+            activeCounts,
+            activeCheckedTotal,
+            activeExactEdition,
+            activeConflictPending,
+            archivedOrHiddenCount,
+          }
+        : {}),
+    };
   }
 }

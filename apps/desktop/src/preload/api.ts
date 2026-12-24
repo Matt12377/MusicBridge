@@ -138,6 +138,13 @@ export interface LibraryGovernancePublicApi {
   startSacdExtract: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.startSacdExtract']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.startSacdExtract']>
   stopSacdExtract: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.stopSacdExtract']>
   getSacdExtractStatus: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.getSacdExtractStatus']>
+  getRecognitionConfig: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.getRecognitionConfig']>
+  setRecognitionConfig: (request: LibraryGovernanceCommandPayloads['libraryGovernance.setRecognitionConfig']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.setRecognitionConfig']>
+  listReleaseRecognitions: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.listReleaseRecognitions']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.listReleaseRecognitions']>
+  startReleaseRecognition: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.startReleaseRecognition']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.startReleaseRecognition']>
+  stopReleaseRecognition: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.stopReleaseRecognition']>
+  getReleaseRecognitionStatus: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.getReleaseRecognitionStatus']>
+  resolveReleaseConflict: (request: LibraryGovernanceCommandPayloads['libraryGovernance.resolveReleaseConflict']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.resolveReleaseConflict']>
 }
 
 export interface MousaDaily35PublicApi {

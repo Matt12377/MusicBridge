@@ -809,6 +809,43 @@ async function dispatch(
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       return runtime.libraryGovernance.getSacdExtractStatus();
     }
+    case 'libraryGovernance.getRecognitionConfig': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.getRecognitionConfig();
+    }
+    case 'libraryGovernance.setRecognitionConfig': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.setRecognitionConfig'];
+      return runtime.libraryGovernance.setRecognitionConfig(p);
+    }
+    case 'libraryGovernance.listReleaseRecognitions': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.listReleaseRecognitions'];
+      return runtime.libraryGovernance.listReleaseRecognitions(p);
+    }
+    case 'libraryGovernance.startReleaseRecognition': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.startReleaseRecognition'];
+      return runtime.libraryGovernance.startReleaseRecognition(p);
+    }
+    case 'libraryGovernance.stopReleaseRecognition': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.stopReleaseRecognition();
+    }
+    case 'libraryGovernance.getReleaseRecognitionStatus': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.getReleaseRecognitionStatus();
+    }
+    case 'libraryGovernance.resolveReleaseConflict': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.resolveReleaseConflict'];
+      return runtime.libraryGovernance.resolveReleaseConflict(p);
+    }
+    case 'libraryGovernance.recognizeIngestDraft': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.recognizeIngestDraft'];
+      return runtime.libraryGovernance.recognizeIngestDraft(p);
+    }
     case 'backgroundEngines.getSnapshot': {
       if (!runtime.backgroundEngines) throw new BridgeError('INTERNAL_ERROR', '后台引擎调度中心未就绪', { httpStatus: 503 });
       return runtime.backgroundEngines.getSnapshot();

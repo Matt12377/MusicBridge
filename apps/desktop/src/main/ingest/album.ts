@@ -192,12 +192,15 @@ export async function readAlbum(files:Inventory,progress:Progress):Promise<Recor
       candidates.sort((a, b) => cuePriority(b.cue, b.cueRel) - cuePriority(a.cue, a.cueRel) || a.cueRel.localeCompare(b.cueRel))
       const winner = candidates[0]
       let conflict = false
+      const normCueText = (s?: string) => (s ?? '').normalize('NFKC').trim().toLowerCase()
       for (const other of candidates.slice(1)) {
         const sameLength = other.cue.tracks.length === winner.cue.tracks.length
         const sameOffsets = sameLength && other.cue.tracks.every((t, i) => Math.abs(t.index01Frames - winner.cue.tracks[i].index01Frames) <= 75)
-        if (!sameOffsets) {
+        const sameAlbum = normCueText(other.cue.album) === normCueText(winner.cue.album)
+        const sameTitles = sameLength && other.cue.tracks.every((t, i) => normCueText(t.title) === normCueText(winner.cue.tracks[i].title))
+        if (!sameOffsets || !sameAlbum || !sameTitles) {
           conflict = true
-          rejected.push(other.cueRel + ' · 同盘存在曲目或时间轴冲突的多份 CUE，请人工核对')
+          rejected.push(other.cueRel + ' · 同盘存在曲目、标题或时间轴冲突的多份 CUE，存在跨碟错源风险，请人工核对')
         }
       }
       if (!conflict) {

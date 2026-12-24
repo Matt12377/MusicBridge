@@ -59,6 +59,28 @@ export interface BackgroundEngineExternalProbes {
   controlArtworkQueue?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
   getDurationScanStatus?: () => Partial<BackgroundTaskSnapshot> | null;
   controlDurationScan?: (action: BackgroundTaskControlAction, scope?: ScanScope) => Promise<BackgroundTaskControlProbeResult>;
+  getReleaseRecognitionStatus?: () => Partial<BackgroundTaskSnapshot> | null;
+  controlReleaseRecognition?: (
+    action: BackgroundTaskControlAction,
+    options?: { scope?: ScanScope; maxReleases?: number; onlyPending?: boolean; cursor?: string },
+  ) => Promise<BackgroundTaskControlProbeResult>;
+  waitForReleaseRecognition?: () => Promise<{
+    state: string;
+    processedReleases: number;
+    remainingReleases?: number;
+    nextCursor?: string;
+    exactEditionCount?: number;
+    conflictCount?: number;
+    error?: string;
+  } | null>;
+  getReleaseRecognitionBackfillState?: () => {
+    enabled: boolean;
+    cursor: string;
+    retryPendingCount: number;
+  } | null;
+  setReleaseRecognitionBackfillCursor?: (cursor: string) => void;
+  getAutoPipelineUserPaused?: () => boolean;
+  setAutoPipelineUserPaused?: (paused: boolean) => void;
   getLoudnessScanStatus?: () => Partial<BackgroundTaskSnapshot> | null;
   controlLoudnessScan?: (action: BackgroundTaskControlAction, scope?: ScanScope) => Promise<BackgroundTaskControlProbeResult>;
   getLyricsBatchStatus?: () => Partial<BackgroundTaskSnapshot> | null;
@@ -107,6 +129,7 @@ export interface BackgroundEngineManagerOptions {
   workerBinaryPath?: string;
   ffmpegBinaryPath?: string;
   pipelinePollMs?: number;
+  onlineGuardPollMs?: number;
   probes?: BackgroundEngineExternalProbes;
 }
 
@@ -185,8 +208,23 @@ export class BackgroundEngineManager {
   private autoPipelineStartedAt: number | undefined;
   private autoPipelineFinishedAt: number | undefined;
   private autoPipelineAbort = false;
+  private autoPipelineUserPaused = false;
+  private consecutiveHighPriorityRuns = 0;
+  private lastIdleBackfillAttemptAt = 0;
+  private lastFailedBatchAt = 0;
+  private readonly backfillStateFile: string;
+  private backfillState: {
+    initialBackfillCompleted: boolean;
+    pendingOnlineRetry: boolean;
+    pendingRecognitionTrackIds?: string[];
+    pendingDirectories?: string[];
+    pendingAssets?: string[];
+    lastBackfillCompletedAt?: number;
+  };
   private autoPipelineRunToken = 0;
   private scanCompletionTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly onlineGuardPollMs: number;
+  private activeOnlineRevokeHandler: (() => void) | null = null;
   private scanCompletionSeenRunning = false;
   private scanCompletionArmedAt = 0;
 
@@ -194,6 +232,7 @@ export class BackgroundEngineManager {
     return [
       { id: 'rules-normalize', label: '基础标签与流派规整', description: '核对艺人、标签、发行标记和流派，保留不同版本', state: 'pending' },
       { id: 'duration-scan', label: '精确时长与采样率扫头', description: '仅读前 64KB 文件头，补全时长与采样率', state: 'pending' },
+      { id: 'release-recognition', label: '整张发行识别', description: '核对 CUE、抓轨日志与多源发行版次，高置信精确版自动写私有库', state: 'pending' },
       { id: 'loudness-scan', label: '响度分析 (EBU R128)', description: '只读计算音量归一化与动态范围', state: 'pending' },
       { id: 'acoustic-index', label: '声学向量与 9×55 流派索引', description: '原生 CoreML ANE 只算新歌，不重算旧库', state: 'pending' },
       { id: 'artwork-batch', label: '高置信封面补齐', description: '五重曲目验真后存入 Mousa 私有库，不改 NAS 原目录', state: 'pending' },
@@ -207,12 +246,77 @@ export class BackgroundEngineManager {
     this.modelsRoot = options.modelsDir ?? path.join(path.dirname(options.dataDir), 'models');
     this.modelInstallDir = path.join(this.modelsRoot, DEFAULT_MODEL_ID);
     this.policyFile = path.join(this.dataDir, 'background-engines.policy.json');
+    this.backfillStateFile = path.join(this.dataDir, 'media-backfill-v1.json');
     this.workerBinaryPath = options.workerBinaryPath;
     this.ffmpegBinaryPath = options.ffmpegBinaryPath;
     this.pipelinePollMs = Math.max(15, options.pipelinePollMs ?? 900);
+    this.onlineGuardPollMs = options.onlineGuardPollMs !== undefined
+      ? Math.max(5, options.onlineGuardPollMs)
+      : options.pipelinePollMs !== undefined && options.pipelinePollMs < 100
+        ? Math.max(5, options.pipelinePollMs)
+        : 1000;
     this.probes = options.probes ?? {};
+    this.autoPipelineUserPaused = this.probes.getAutoPipelineUserPaused?.() ?? false;
+    this.backfillState = this.loadBackfillState();
     this.policy = this.loadPolicy();
     this.refreshInstalledModelState();
+  }
+
+  private loadBackfillState(): {
+    initialBackfillCompleted: boolean;
+    pendingOnlineRetry: boolean;
+    pendingRecognitionTrackIds?: string[];
+    pendingDirectories?: string[];
+    pendingAssets?: string[];
+    lastBackfillCompletedAt?: number;
+  } {
+    try {
+      if (fs.existsSync(this.backfillStateFile)) {
+        const raw = JSON.parse(fs.readFileSync(this.backfillStateFile, 'utf8')) as Record<string, unknown>;
+        return {
+          initialBackfillCompleted: raw.initialBackfillCompleted === true,
+          pendingOnlineRetry: raw.pendingOnlineRetry === true,
+          ...(Array.isArray(raw.pendingRecognitionTrackIds)
+            ? {
+                pendingRecognitionTrackIds: raw.pendingRecognitionTrackIds.filter(
+                  (x): x is string => typeof x === 'string' && x.length > 0,
+                ),
+              }
+            : {}),
+          ...(Array.isArray(raw.pendingDirectories)
+            ? {
+                pendingDirectories: raw.pendingDirectories.filter(
+                  (x): x is string => typeof x === 'string' && x.length > 0,
+                ),
+              }
+            : {}),
+          ...(Array.isArray(raw.pendingAssets)
+            ? {
+                pendingAssets: raw.pendingAssets.filter(
+                  (x): x is string => typeof x === 'string' && x.length > 0,
+                ),
+              }
+            : {}),
+          ...(typeof raw.lastBackfillCompletedAt === 'number'
+            ? { lastBackfillCompletedAt: raw.lastBackfillCompletedAt }
+            : {}),
+        };
+      }
+    } catch {
+      // ignore corrupted state file and rebuild cleanly
+    }
+    return { initialBackfillCompleted: false, pendingOnlineRetry: false };
+  }
+
+  private saveBackfillState(): void {
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      const tmp = `${this.backfillStateFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.backfillState), { mode: 0o600 });
+      fs.renameSync(tmp, this.backfillStateFile);
+    } catch {
+      // non-fatal
+    }
   }
 
   private clampWorkers(n: unknown): number {
@@ -509,14 +613,21 @@ export class BackgroundEngineManager {
       this.buildTaskRow('library-scan', '本地曲库扫描', 'Rust 媒体 Worker 增量扫描与 FSEvents 监听', this.probes.getLibraryScanStatus?.(), now),
       this.buildTaskRow('artwork-queue', '专辑封面队列', '内嵌与目录封面压缩缓存队列', this.probes.getArtworkQueueStatus?.(), now),
       this.buildTaskRow('duration-scan', '精确时长补扫', '补齐缺失曲目时长与采样率元数据', this.probes.getDurationScanStatus?.(), now),
+      this.buildTaskRow('release-recognition', '整张发行识别', 'CUE / 抓轨日志与多源发行版次核验（仅写私有库）', this.probes.getReleaseRecognitionStatus?.(), now),
       this.buildTaskRow('loudness-scan', '响度分析 (EBU R128)', '音量归一化与动态范围分析', this.probes.getLoudnessScanStatus?.(), now),
-      this.buildTaskRow('lyrics-batch', '歌词批量补全', '自动匹配同步歌词并存入 Mousa 私有库（开启源写时同步写入 .lrc）', this.probes.getLyricsBatchStatus?.(), now),
+      this.buildTaskRow('lyrics-batch', '歌词批量补全', '自动匹配同步歌词并存入 Mousa 私有库（原目录保持只读，不覆写已有 .lrc）', this.probes.getLyricsBatchStatus?.(), now),
       this.buildTaskRow('cue-split-batch', '整轨 CUE 分轨', '整轨音频无损切分任务', this.probes.getCueSplitBatchStatus?.(), now),
       this.buildTaskRow('genre-enrichment', '双轴流派在线补全', 'MusicBrainz 专辑粒度流派回填（可回滚覆盖层）', this.probes.getGenreEnrichStatus?.(), now),
       this.buildTaskRow('sacd-extract', 'SACD 母盘 DSF 提取', '保留 .iso 母盘并提取 2.0 立体声 .dsf', this.probes.getSacdExtractStatus?.(), now),
     ];
 
     const completedStages = this.autoPipelineStages.filter(s => s.state === 'completed').length;
+    const backfillState = this.probes.getReleaseRecognitionBackfillState?.();
+    const recTaskStatus = this.probes.getReleaseRecognitionStatus?.();
+    const backfillRemaining =
+      typeof recTaskStatus?.total === 'number' && typeof recTaskStatus?.current === 'number' && recTaskStatus.state === 'running'
+        ? Math.max(0, recTaskStatus.total - recTaskStatus.current)
+        : undefined;
     const autoPipeline: MediaAutoPipelineSnapshot = {
       state: this.autoPipelineState,
       trigger: this.autoPipelineTrigger,
@@ -525,6 +636,9 @@ export class BackgroundEngineManager {
       totalStages: MEDIA_AUTO_PIPELINE_STAGE_IDS.length,
       stages: this.autoPipelineStages.map(s => ({ ...s })),
       summary: this.autoPipelineSummary,
+      ...(this.autoPipelineUserPaused ? { userPaused: true } : {}),
+      ...(backfillRemaining !== undefined ? { backfillRemaining } : {}),
+      ...(backfillState && backfillState.retryPendingCount > 0 ? { retryPendingCount: backfillState.retryPendingCount } : {}),
       ...(this.autoPipelineStartedAt !== undefined ? { startedAt: this.autoPipelineStartedAt } : {}),
       ...(this.autoPipelineFinishedAt !== undefined ? { finishedAt: this.autoPipelineFinishedAt } : {}),
       updatedAt: now,
@@ -687,6 +801,7 @@ export class BackgroundEngineManager {
       'library-scan': this.probes.controlLibraryScan,
       'artwork-queue': this.probes.controlArtworkQueue,
       'duration-scan': this.probes.controlDurationScan,
+      'release-recognition': this.probes.controlReleaseRecognition,
       'loudness-scan': this.probes.controlLoudnessScan,
       'lyrics-batch': this.probes.controlLyricsBatch,
       'cue-split-batch': this.probes.controlCueSplitBatch,
@@ -1104,6 +1219,7 @@ export class BackgroundEngineManager {
   }
 
   private followup?: ScanFollowup;
+  private followupInitTimer?: ReturnType<typeof setTimeout> | undefined;
   private followupTimer?: ReturnType<typeof setInterval>;
   private checking = false;
   private pendingScans: ScanEntry[] = [];
@@ -1111,12 +1227,24 @@ export class BackgroundEngineManager {
   private owned: {id: BackgroundTaskId; status: () => Partial<BackgroundTaskSnapshot> | null | undefined; started?: number | undefined} | null = null;
   private stopping = false;
 
-  public watchScans(database: string, dataset: string, interval = 6000): void {
+  public watchScans(database: string, dataset: string, interval = 6000, initialDelayMs = 0): void {
     if (this.followup || !dataset) return;
     this.followup = new ScanFollowup(database,dataset);
-    void this.checkScans();
-    this.followupTimer = setInterval(() => { void this.checkScans(); },interval);
-    this.followupTimer.unref();
+    const armPeriodic = () => {
+      if (!this.followup) return;
+      void this.checkScans();
+      this.followupTimer = setInterval(() => { void this.checkScans(); },interval);
+      this.followupTimer.unref();
+    };
+    if (initialDelayMs > 0) {
+      this.followupInitTimer = setTimeout(() => {
+        this.followupInitTimer = undefined;
+        armPeriodic();
+      }, initialDelayMs);
+      this.followupInitTimer.unref();
+    } else {
+      armPeriodic();
+    }
   }
 
   public hasMediaBatch(): boolean {
@@ -1132,6 +1260,8 @@ export class BackgroundEngineManager {
   private async checkScans(): Promise<void> {
     const monitor = this.followup;
     if (!monitor || this.checking || this.stopping || this.autoPipelineState === 'running') return;
+    // 用户主动暂停后，播放结束或周期扫描绝不偷偷自启，必须由用户明确恢复
+    if (this.autoPipelineUserPaused) return;
     this.checking = true;
     const token = this.autoPipelineRunToken;
     const cancelled = () => token !== this.autoPipelineRunToken || !this.followup;
@@ -1144,10 +1274,80 @@ export class BackgroundEngineManager {
           this.autoPipelineSummary = '扫描范围已变更，已取消本批处理';
           this.emitChanged(true);
         }
+        // 1A 空闲存量首轮建账、续批巡航、离线恢复补查与 30 分钟重试队列唤醒
+        const backfill = this.probes.getReleaseRecognitionBackfillState?.();
+        const enabled = this.probes.automaticEnabled?.() !== false;
+        const onlineOk = this.probes.onlineAllowed?.() !== false;
+        const nowMs = Date.now();
+        const failedBackoffOk = this.lastFailedBatchAt === 0 || nowMs - this.lastFailedBatchAt >= 30_000;
+        const hasDeferredOnline = this.backfillState.pendingOnlineRetry;
+        const needsInitialBackfill = Boolean(backfill?.enabled && !this.backfillState.initialBackfillCompleted);
+        const hasCursorBackfill = Boolean(backfill?.enabled && backfill.cursor.length > 0);
+        const retryDue = Boolean(
+          backfill?.enabled &&
+            backfill.retryPendingCount > 0 &&
+            (this.lastIdleBackfillAttemptAt === 0 || nowMs - this.lastIdleBackfillAttemptAt >= 30 * 60 * 1000),
+        );
+        const idleCooldownOk =
+          hasDeferredOnline || this.lastIdleBackfillAttemptAt === 0 || nowMs - this.lastIdleBackfillAttemptAt >= 15_000;
+        if (
+          enabled &&
+          onlineOk &&
+          failedBackoffOk &&
+          idleCooldownOk &&
+          !this.probes.isMediaBusy?.() &&
+          !this.probes.isAcousticsMeasurementActive?.() &&
+          this.probes.controlReleaseRecognition &&
+          (hasDeferredOnline || needsInitialBackfill || hasCursorBackfill || retryDue)
+        ) {
+          this.lastIdleBackfillAttemptAt = nowMs;
+          this.consecutiveHighPriorityRuns = 0;
+          if (
+            hasDeferredOnline &&
+            (this.backfillState.pendingRecognitionTrackIds?.length || this.backfillState.pendingDirectories?.length)
+          ) {
+            const deferredIds = new Set(this.backfillState.pendingRecognitionTrackIds ?? []);
+            const deferredDirs = new Set(this.backfillState.pendingDirectories ?? []);
+            const deferredAssets = new Set(this.backfillState.pendingAssets ?? []);
+            const deferredScope: ScanScope = {
+              tracks: deferredIds,
+              assets: deferredAssets,
+              directories: deferredDirs,
+              neighbors: new Set(deferredIds),
+              neighborAssets: new Set(deferredAssets),
+            };
+            this.startRun('post-scan', deferredScope, { isDeferredOnlineRetry: true });
+          } else {
+            this.startRun('post-scan', undefined, { isDeferredOnlineRetry: hasDeferredOnline });
+          }
+        }
+        return;
+      }
+      // 1A 公平调度：连续处理 3 批高优新歌扫描后，若存在待续存量断点且空闲，穿插 1 轮存量微批防止存量饥饿
+      const backfill = this.probes.getReleaseRecognitionBackfillState?.();
+      if (
+        this.consecutiveHighPriorityRuns >= 3 &&
+        backfill?.enabled &&
+        backfill.cursor.length > 0 &&
+        this.probes.automaticEnabled?.() !== false &&
+        this.probes.onlineAllowed?.() !== false &&
+        !this.probes.isMediaBusy?.() &&
+        !running
+      ) {
+        this.consecutiveHighPriorityRuns = 0;
+        this.lastIdleBackfillAttemptAt = Date.now();
+        this.startRun('post-scan');
         return;
       }
       const enabled = this.probes.automaticEnabled?.() !== false;
-      if (enabled && (running || !ready || this.probes.isMediaBusy?.())) {
+      // R5: 自动总开关关闭时保留未消费扫描，绝不提前 commit 吞掉待办，重新打开总开关后即可自动补齐！
+      if (!enabled) {
+        return;
+      }
+      if (this.lastFailedBatchAt > 0 && Date.now() - this.lastFailedBatchAt < 30_000) {
+        return;
+      }
+      if (running || !ready || this.probes.isMediaBusy?.()) {
         const title = running ? '等待各音乐目录扫描结束' : this.probes.isMediaBusy?.() ? '等待播放或测量结束' : '正在核对本批扫描结果';
         if (this.autoPipelineState !== 'armed_after_scan' || this.autoPipelineSummary !== title) {
           this.autoPipelineState = 'armed_after_scan';
@@ -1160,12 +1360,13 @@ export class BackgroundEngineManager {
         return;
       }
       if (!ready) return;
-      const scope = enabled ? await monitor.delta(pending,() => cancelled() || !!this.probes.isMediaBusy?.()) : undefined;
+      const scope = await monitor.delta(pending,() => cancelled() || !!this.probes.isMediaBusy?.());
       if (cancelled() || scope === null) return;
       const now = monitor.poll();
       if (!now.ready || now.running || this.probes.isMediaBusy?.()) return;
+      if (this.probes.automaticEnabled?.() === false) return;
       const failed = pending.filter(j => j.phase !== 'completed').length;
-      if (!scope?.tracks.size || this.probes.automaticEnabled?.() === false) {
+      if (!scope?.tracks.size) {
         monitor.commit(pending);
         this.pendingScans = [];
         this.autoPipelineTrigger = 'post-scan';
@@ -1173,13 +1374,14 @@ export class BackgroundEngineManager {
         this.autoPipelineStages = BackgroundEngineManager.createInitialPipelineStages();
         this.autoPipelineFinishedAt = Date.now();
         this.autoPipelineSummary = failed ? '有 ' + failed + ' 个扫描未成功，未启动资料补齐'
-          : enabled ? '未发现新增或变更曲目，本次无需处理' : '自动识别已关闭，未启动资料补齐';
+          : '未发现新增或变更曲目，本次无需处理';
         for (const stage of this.autoPipelineStages) this.setPipelineStage(stage.id,'skipped',this.autoPipelineSummary);
         this.emitChanged(true);
         return;
       }
       this.activeBatch = pending;
       this.pendingScans = [];
+      this.consecutiveHighPriorityRuns += 1;
       this.startRun('post-scan',scope);
     } catch {
       if (!cancelled() && this.autoPipelineState !== 'error') {
@@ -1194,6 +1396,13 @@ export class BackgroundEngineManager {
     return status?.state === 'running' || status?.state === 'yielding' || status?.state === 'paused';
   }
 
+  /** 联网识别许可切换时由宿主即时通知，无需等待下一轮定时轮询即可中断在途外源识别。 */
+  public notifyOnlinePermissionChanged(allowed: boolean): void {
+    if (!allowed) {
+      this.activeOnlineRevokeHandler?.();
+    }
+  }
+
   public async controlAutoPipeline(
     action: MediaAutoPipelineAction,
     triggerSource: 'manual' | 'post-scan' = 'manual',
@@ -1202,6 +1411,8 @@ export class BackgroundEngineManager {
     if (action === 'stop') {
       this.stopping = true;
       this.autoPipelineAbort = true;
+      this.autoPipelineUserPaused = true;
+      this.probes.setAutoPipelineUserPaused?.(true);
       this.autoPipelineRunToken++;
       this.clearScanCompletionWatcher();
       const owned = this.owned;
@@ -1214,6 +1425,9 @@ export class BackgroundEngineManager {
             ok = (await this.controlTask(owned.id,'stop')).ok;
           }
         }
+        if (this.autoPipelineCurrentStage === 'release-recognition') {
+          await this.probes.controlReleaseRecognition?.('stop');
+        }
         if (this.autoPipelineCurrentStage === 'semantic-tagging') {
           await this.probes.stopSemanticTagging?.();
         }
@@ -1223,11 +1437,11 @@ export class BackgroundEngineManager {
         if (entries.length) this.followup?.commit(entries);
       } catch { ok = false; }
       this.activeBatch = this.pendingScans = [];
-      if (this.autoPipelineCurrentStage) this.setPipelineStage(this.autoPipelineCurrentStage, ok ? 'stopped':'error', ok ? '已手动停止':'未能确认停止');
+      if (this.autoPipelineCurrentStage) this.setPipelineStage(this.autoPipelineCurrentStage, ok ? 'stopped':'error', ok ? '已手动暂停（需点击恢复）':'未能确认停止');
       this.autoPipelineCurrentStage = null;
       this.autoPipelineState = ok ? 'stopped' : 'error';
       this.autoPipelineFinishedAt = Date.now();
-      this.autoPipelineSummary = ok ? '本批已停止，保留已完成的结果' : '未能确认停止，请检查单项任务';
+      this.autoPipelineSummary = ok ? '已手动暂停，保留当前断点，需点击恢复才继续' : '未能确认停止，请检查单项任务';
       this.stopping = false;
       this.emitChanged(true);
       return {ok, action, message:this.autoPipelineSummary};
@@ -1235,6 +1449,9 @@ export class BackgroundEngineManager {
 
     if (action === 'arm-after-scan') {
       if (this.followup) {
+        if (this.autoPipelineUserPaused) {
+          return { ok: true, action, message: '自动整理已手动暂停，恢复后将继续跟踪目录扫描' };
+        }
         void this.checkScans();
         return {ok:true,action,message:'已由媒体处理中心跟踪各目录扫描'};
       }
@@ -1284,11 +1501,17 @@ export class BackgroundEngineManager {
     if (this.autoPipelineState === 'running' || this.autoPipelineState === 'armed_after_scan') {
       return {ok:false,action,message:'已有自动处理任务，请先等待本批结束'};
     }
+    this.autoPipelineUserPaused = false;
+    this.probes.setAutoPipelineUserPaused?.(false);
     this.startRun(triggerSource);
     return {ok:true,action,message:'已启动后台资料补齐，原始音乐保持只读'};
   }
 
-  private startRun(trigger: 'manual'|'post-scan', scope?: ScanScope): void {
+  private startRun(
+    trigger: 'manual' | 'post-scan',
+    scope?: ScanScope,
+    options: { isDeferredOnlineRetry?: boolean } = {},
+  ): void {
     this.clearScanCompletionWatcher();
     this.autoPipelineAbort = false;
     const token = ++this.autoPipelineRunToken;
@@ -1299,15 +1522,21 @@ export class BackgroundEngineManager {
     this.autoPipelineFinishedAt = undefined;
     this.autoPipelineSummary = scope ? '正在处理本批 ' + scope.tracks.size + ' 首变更曲目' : '正在核对曲库资料';
     this.emitChanged(true);
-    void this.runAutoPipelineAsync(token,scope);
+    void this.runAutoPipelineAsync(token, scope, options);
   }
 
-  private async runAutoPipelineAsync(token:number, scope?:ScanScope): Promise<void> {
+  private async runAutoPipelineAsync(
+    token: number,
+    scope?: ScanScope,
+    options: { isDeferredOnlineRetry?: boolean } = {},
+  ): Promise<void> {
     const stale = () => this.autoPipelineAbort || token !== this.autoPipelineRunToken;
     const sleep = () => new Promise<void>(resolve => setTimeout(resolve, this.pipelinePollMs));
     const p = this.probes;
     const busy = () => p.isMediaBusy?.() || p.isAcousticsMeasurementActive?.();
     const counts = () => scope ? undefined : p.getAutoPipelinePendingCounts?.();
+    let deferCommitForRetry = false;
+    let deferredRecognitionOffline = false;
     const runTask = async (id:MediaAutoPipelineStageId, task:BackgroundTaskId,
       status:() => Partial<BackgroundTaskSnapshot> | null | undefined, begin:() => Promise<boolean>) => {
       const initial = status();
@@ -1372,6 +1601,259 @@ export class BackgroundEngineManager {
             });
             break;
           }
+          case 'release-recognition': {
+            if (!p.controlReleaseRecognition || !p.waitForReleaseRecognition) {
+              skip('发行识别模块未挂载');
+              break;
+            }
+            if (p.onlineAllowed?.() === false) {
+              deferredRecognitionOffline = true;
+              skip('未启用联网识别，待联网后自动补查');
+              break;
+            }
+            const backfill = p.getReleaseRecognitionBackfillState?.();
+            const hasDownstreamPending = (): boolean => {
+              const c = counts();
+              const pendingLoudness = c?.loudnessPending ?? 0;
+              const pendingArtwork = c?.artworkMissing ?? 0;
+              const pendingLyrics = p.onlineAllowed?.() !== false ? (c?.lyricsMissing ?? 0) : 0;
+              const pendingAcoustic =
+                this.policy.autoIndexNewTracks && this.modelState === 'ready' && Boolean(this.getWorkerBinaryPath())
+                  ? this.getSnapshot().acousticModel.pendingTrackCount
+                  : 0;
+              const pendingSemantic = p.getPendingSemanticCount?.() ?? 0;
+              return pendingLoudness > 0 || pendingArtwork > 0 || pendingLyrics > 0 || pendingAcoustic > 0 || pendingSemantic > 0;
+            };
+            // 无范围存量巡航时，若下游声学/响度/封面/歌词/语义步骤仍有待办，先跑 1 个轻量微批（30 张）保存断点并立即轮转下游，
+            // 避免慢速联网识别长期阻塞后续本地算力与补齐步骤；下游清零后或增量新歌仍连续推进至 remaining === 0。
+            const rotateForDownstream = !scope && Boolean(backfill?.enabled) && hasDownstreamPending();
+            const batchMaxReleases = rotateForDownstream ? 30 : 200;
+            let totalProcessed = 0;
+            let totalExact = 0;
+            let totalConflict = 0;
+            let yieldedRemaining = 0;
+            let cursor = scope ? '' : (backfill?.cursor ?? '');
+            // R5: 无论带范围增量（如一次导入 201/401 张）还是无范围存量巡航，均按页连续推进直至 remaining === 0
+            const maxMicroBatches = scope ? 128 : (rotateForDownstream ? 1 : (backfill?.enabled ? 128 : 1));
+            let stoppedEarly = false;
+            let recognitionCompletedCleanly = false;
+            let encounteredError: string | undefined;
+
+            for (let pass = 0; pass < maxMicroBatches; pass += 1) {
+              if (stale()) { stoppedEarly = true; break; }
+              if (p.onlineAllowed?.() === false) {
+                stoppedEarly = true;
+                deferredRecognitionOffline = true;
+                break;
+              }
+              while (busy()) {
+                const msg = '播放或声学测量优先，发行识别已自动让路';
+                if (this.autoPipelineSummary !== msg) { this.autoPipelineSummary = msg; this.emitChanged(true); }
+                await sleep();
+                if (stale()) { stoppedEarly = true; break; }
+              }
+              if (stoppedEarly) break;
+
+              // R5 并发归属保护：若另一独立识别任务正在运行，明确等待对方结束后再启动本次专属范围，绝不借对方回执结账
+              let okStart = false;
+              let startRes: BackgroundTaskControlProbeResult = false;
+              for (let busyAttempt = 0; busyAttempt < 8; busyAttempt += 1) {
+                if (stale()) { stoppedEarly = true; break; }
+                if (p.onlineAllowed?.() === false) {
+                  stoppedEarly = true;
+                  deferredRecognitionOffline = true;
+                  break;
+                }
+                startRes = await p.controlReleaseRecognition('start', {
+                  ...(scope ? { scope } : {}),
+                  onlyPending: true,
+                  maxReleases: batchMaxReleases,
+                  ...(cursor ? { cursor } : {}),
+                });
+                okStart = typeof startRes === 'boolean' ? startRes : startRes.ok;
+                if (okStart) break;
+                const errMsg = typeof startRes === 'object' ? (startRes.message ?? '') : '';
+                const isBusyConflict =
+                  typeof startRes === 'boolean' || /^BUSY:/iu.test(errMsg) || /正在运行/u.test(errMsg);
+                if (!isBusyConflict) {
+                  encounteredError = errMsg || '整张发行识别启动失败';
+                  break;
+                }
+                await p.waitForReleaseRecognition();
+                await sleep();
+              }
+              if (stoppedEarly) break;
+              if (!okStart) {
+                encounteredError = encounteredError || '已有其他发行识别占用，保留本批稍后重试';
+                break;
+              }
+
+              // R5 运行中联网许可撤回守护：支持事件即时通知 + 温和轮询（生产默认 1000ms，不再 5ms 空转 stat）
+              let revokedMidRun = false;
+              const triggerOnlineRevoke = () => {
+                if (revokedMidRun) return;
+                revokedMidRun = true;
+                void p.controlReleaseRecognition?.('stop');
+              };
+              this.activeOnlineRevokeHandler = triggerOnlineRevoke;
+              const onlineGuardTimer = p.onlineAllowed
+                ? setInterval(() => {
+                    if (p.onlineAllowed?.() === false) {
+                      triggerOnlineRevoke();
+                    }
+                  }, this.onlineGuardPollMs)
+                : null;
+              onlineGuardTimer?.unref?.();
+              // 实时把当前正在核验的专辑名与批内进度透出给桌面界面，避免长批次期间界面长时间静默
+              let lastLiveStageText = '';
+              const liveProgressTimer = p.getReleaseRecognitionStatus
+                ? setInterval(() => {
+                    if (stale() || revokedMidRun) return;
+                    const live = p.getReleaseRecognitionStatus?.();
+                    if (!live || live.state !== 'running') return;
+                    const liveDetail = live.detail
+                      ? `正在核验：${live.detail}`
+                      : typeof live.current === 'number' && typeof live.total === 'number' && live.total > 0
+                        ? `正在核验 ${live.current}/${live.total} 张…`
+                        : '';
+                    if (liveDetail && liveDetail !== lastLiveStageText) {
+                      lastLiveStageText = liveDetail;
+                      this.setPipelineStage(id, 'running', liveDetail);
+                      this.autoPipelineSummary = `第 ${index + 1}/${this.autoPipelineStages.length} 步 · ${stage.label}（${liveDetail}）`;
+                      this.emitChanged(true);
+                    }
+                  }, 1500)
+                : null;
+              liveProgressTimer?.unref?.();
+              let job: Awaited<ReturnType<NonNullable<BackgroundEngineExternalProbes['waitForReleaseRecognition']>>> = null;
+              try {
+                job = await p.waitForReleaseRecognition();
+              } finally {
+                if (this.activeOnlineRevokeHandler === triggerOnlineRevoke) {
+                  this.activeOnlineRevokeHandler = null;
+                }
+                if (onlineGuardTimer) clearInterval(onlineGuardTimer);
+                if (liveProgressTimer) clearInterval(liveProgressTimer);
+              }
+              if (stale()) { stoppedEarly = true; break; }
+              if (revokedMidRun || p.onlineAllowed?.() === false) {
+                if (job) {
+                  totalProcessed += job.processedReleases;
+                  totalExact += job.exactEditionCount ?? 0;
+                  totalConflict += job.conflictCount ?? 0;
+                }
+                if (!scope && job?.nextCursor) {
+                  p.setReleaseRecognitionBackfillCursor?.(job.nextCursor);
+                }
+                stoppedEarly = true;
+                deferredRecognitionOffline = true;
+                break;
+              }
+              if (!job) break;
+              if (job.state === 'error') {
+                encounteredError = job.error || '发行识别执行异常';
+                break;
+              }
+              totalProcessed += job.processedReleases;
+              totalExact += job.exactEditionCount ?? 0;
+              totalConflict += job.conflictCount ?? 0;
+
+              if ((job.remainingReleases ?? 0) > 0 && job.nextCursor && job.nextCursor !== cursor) {
+                cursor = job.nextCursor;
+                if (!scope) p.setReleaseRecognitionBackfillCursor?.(cursor);
+                if (rotateForDownstream) {
+                  yieldedRemaining = job.remainingReleases ?? 0;
+                  break;
+                }
+                this.setPipelineStage(
+                  id,
+                  'running',
+                  `已核验 ${totalProcessed} 张（精确版 ${totalExact} · 待确认 ${totalConflict}），余 ${job.remainingReleases} 张自动续批…`,
+                );
+                this.emitChanged(true);
+                // 1A 公平让位：仅在无范围存量巡航时，若此时有新扫描到的新歌排队，保存存量断点并让出给高优新歌
+                if (!scope && this.followup && this.followup.poll().pending.length > 0) {
+                  stoppedEarly = true;
+                  break;
+                }
+                continue;
+              }
+              if (!scope) {
+                p.setReleaseRecognitionBackfillCursor?.('');
+              }
+              recognitionCompletedCleanly = true;
+              break;
+            }
+            if (stale()) return;
+            if (encounteredError) {
+              deferCommitForRetry = true;
+              this.setPipelineStage(id, 'error', encounteredError);
+            } else if (stoppedEarly) {
+              if (deferredRecognitionOffline && scope) {
+                const mergedTracks = new Set([...(this.backfillState.pendingRecognitionTrackIds ?? []), ...scope.tracks]);
+                const mergedDirs = new Set([...(this.backfillState.pendingDirectories ?? []), ...scope.directories]);
+                const mergedAssets = new Set([...(this.backfillState.pendingAssets ?? []), ...scope.assets]);
+                this.backfillState.pendingOnlineRetry = true;
+                if (mergedTracks.size <= 5000) this.backfillState.pendingRecognitionTrackIds = [...mergedTracks];
+                else delete this.backfillState.pendingRecognitionTrackIds;
+                if (mergedDirs.size > 0 && mergedDirs.size <= 5000) this.backfillState.pendingDirectories = [...mergedDirs];
+                else if (mergedDirs.size > 5000) delete this.backfillState.pendingDirectories;
+                if (mergedAssets.size > 0 && mergedAssets.size <= 5000) this.backfillState.pendingAssets = [...mergedAssets];
+                else if (mergedAssets.size > 5000) delete this.backfillState.pendingAssets;
+                this.saveBackfillState();
+              }
+              this.setPipelineStage(
+                id,
+                'stopped',
+                deferredRecognitionOffline
+                  ? `联网许可已关闭，已中止后续请求（本批已完成 ${totalProcessed} 张，断点已保存）`
+                  : `已暂停（本批已完成 ${totalProcessed} 张，断点已保存）`,
+              );
+            } else if (totalProcessed === 0) {
+              if (recognitionCompletedCleanly) {
+                if (!scope) {
+                  this.backfillState.initialBackfillCompleted = true;
+                  this.backfillState.pendingOnlineRetry = false;
+                  delete this.backfillState.pendingRecognitionTrackIds;
+                  delete this.backfillState.pendingDirectories;
+                  delete this.backfillState.pendingAssets;
+                  this.backfillState.lastBackfillCompletedAt = Date.now();
+                  this.saveBackfillState();
+                } else if (options.isDeferredOnlineRetry) {
+                  this.backfillState.pendingOnlineRetry = false;
+                  delete this.backfillState.pendingRecognitionTrackIds;
+                  delete this.backfillState.pendingDirectories;
+                  delete this.backfillState.pendingAssets;
+                  this.saveBackfillState();
+                }
+              }
+              skip('暂无待核验的发行单元');
+            } else {
+              if (recognitionCompletedCleanly) {
+                if (!scope) {
+                  this.backfillState.initialBackfillCompleted = true;
+                  this.backfillState.pendingOnlineRetry = false;
+                  delete this.backfillState.pendingRecognitionTrackIds;
+                  delete this.backfillState.pendingDirectories;
+                  delete this.backfillState.pendingAssets;
+                  this.backfillState.lastBackfillCompletedAt = Date.now();
+                  this.saveBackfillState();
+                } else if (options.isDeferredOnlineRetry) {
+                  this.backfillState.pendingOnlineRetry = false;
+                  delete this.backfillState.pendingRecognitionTrackIds;
+                  delete this.backfillState.pendingDirectories;
+                  delete this.backfillState.pendingAssets;
+                  this.saveBackfillState();
+                }
+              }
+              const summaryParts = [`已核验 ${totalProcessed} 张`];
+              if (totalExact > 0) summaryParts.push(`精确版 ${totalExact}`);
+              if (totalConflict > 0) summaryParts.push(`待确认 ${totalConflict}`);
+              if (yieldedRemaining > 0) summaryParts.push(`余 ${yieldedRemaining} 张空闲自动续批`);
+              this.setPipelineStage(id, 'completed', summaryParts.join(' · '));
+            }
+            break;
+          }
           case 'acoustic-index': {
             this.refreshInstalledModelState();
             if (!this.policy.autoIndexNewTracks) { skip('已关闭自动声学索引'); break; }
@@ -1386,13 +1868,18 @@ export class BackgroundEngineManager {
           }
           case 'artwork-batch':
           case 'lyrics-batch': {
-            if (id === 'lyrics-batch' && scope && p.onlineAllowed?.() !== true) { skip('未启用联网识别，保留本地资料'); break; }
+            const onlineBlocked = p.onlineAllowed?.() === false;
+            if (id === 'lyrics-batch' && (onlineBlocked || (scope && p.onlineAllowed?.() !== true))) {
+              skip('未启用联网识别，保留本地资料');
+              break;
+            }
             const art = id === 'artwork-batch';
             const start = art ? p.startPrivateArtworkBatch : p.startPrivateLyricsBatch;
             const status = art ? p.getArtworkQueueStatus : p.getLyricsBatchStatus;
             if (!start || !status) { skip('资料服务未就绪'); break; }
             if (art && counts()?.artworkMissing === 0) { skip('暂无待补封面'); break; }
-            await runTask(id,art ? 'artwork-queue' : id,status,async () => start(scope, !!scope && p.onlineAllowed?.() !== true));
+            const forceLocalOnly = onlineBlocked || (!!scope && p.onlineAllowed?.() !== true);
+            await runTask(id, art ? 'artwork-queue' : id, status, async () => start(scope, forceLocalOnly));
             break;
           }
           case 'semantic-tagging': {
@@ -1416,10 +1903,29 @@ export class BackgroundEngineManager {
     let summary = '完成 ' + count('completed') + ' 步 · 跳过 ' + count('skipped') + ' 步 · 异常 ' + count('error') + ' 步';
     if (count('stopped')) summary += ' · 中止 ' + count('stopped') + ' 步';
     if (failed) summary += ' · 另有 ' + failed + ' 个扫描未成功';
+    // R5 + R6 #06: 离线扫描完成本地阶段后持久化待补查曲目与目录集合，恢复联网后识别与封面均能自动续办
+    if (deferredRecognitionOffline && scope) {
+      const mergedTracks = new Set([...(this.backfillState.pendingRecognitionTrackIds ?? []), ...scope.tracks]);
+      const mergedDirs = new Set([...(this.backfillState.pendingDirectories ?? []), ...scope.directories]);
+      const mergedAssets = new Set([...(this.backfillState.pendingAssets ?? []), ...scope.assets]);
+      this.backfillState.pendingOnlineRetry = true;
+      if (mergedTracks.size <= 5000) this.backfillState.pendingRecognitionTrackIds = [...mergedTracks];
+      else delete this.backfillState.pendingRecognitionTrackIds;
+      if (mergedDirs.size > 0 && mergedDirs.size <= 5000) this.backfillState.pendingDirectories = [...mergedDirs];
+      else if (mergedDirs.size > 5000) delete this.backfillState.pendingDirectories;
+      if (mergedAssets.size > 0 && mergedAssets.size <= 5000) this.backfillState.pendingAssets = [...mergedAssets];
+      else if (mergedAssets.size > 5000) delete this.backfillState.pendingAssets;
+      this.saveBackfillState();
+    }
     this.autoPipelineState = count('error') || failed ? 'error' : count('stopped') ? 'stopped' : 'completed';
-    try {
-      if (this.activeBatch.length) this.followup?.commit(this.activeBatch);
-    } catch { this.autoPipelineState = 'error'; summary += ' · 未保存进度'; }
+    if (deferCommitForRetry) {
+      // R5: 识别阶段失败时不提前结清扫描批，保留恢复机会并在冷却后或重启后自动补跑
+      this.lastFailedBatchAt = Date.now();
+    } else {
+      try {
+        if (this.activeBatch.length) this.followup?.commit(this.activeBatch);
+      } catch { this.autoPipelineState = 'error'; summary += ' · 未保存进度'; }
+    }
     this.activeBatch = [];
     this.autoPipelineCurrentStage = null;
     this.autoPipelineFinishedAt = Date.now();
@@ -1428,6 +1934,10 @@ export class BackgroundEngineManager {
   }
 
   public dispose(): void {
+    if (this.followupInitTimer) {
+      clearTimeout(this.followupInitTimer);
+      this.followupInitTimer = undefined;
+    }
     clearInterval(this.followupTimer);
     delete this.followup;
     this.autoPipelineAbort = true;

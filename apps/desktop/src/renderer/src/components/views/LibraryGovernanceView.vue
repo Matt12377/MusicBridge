@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import IngestWorkbench from './IngestWorkbench.vue'
+import ReleaseRecognitionWorkbench from './ReleaseRecognitionWorkbench.vue'
 import LocalLyricsMatchDrawer from '../LocalLyricsMatchDrawer.vue'
 import { useCorrections } from '../../manual-corrections.js'
 import { simplify } from '../../../../shared/ingest-simplify.js'
@@ -38,7 +39,19 @@ import MusicAnalysisPanel from './MusicAnalysisPanel.vue'
 import type { useBackgroundEngines } from '../../composables/useBackgroundEngines.js'
 
 const corrections = useCorrections()
-const inboxOpen = ref(false)
+const activeWorkspace = ref<'governance' | 'ingest'>('governance')
+const recognitionDrawerOpen = ref(false)
+const recognitionDrawerFilter = ref<'all' | 'conflict_pending' | 'exact_edition' | 'release_group' | 'local_curated' | 'independent_local' | 'unmatched'>('conflict_pending')
+const recognitionNavNonce = ref(0)
+const recognitionSectionRef = ref<HTMLElement | null>(null)
+function openRecognitionPanel(filter: 'all' | 'conflict_pending' | 'exact_edition' | 'release_group' | 'local_curated' | 'independent_local' | 'unmatched' = 'conflict_pending'): void {
+  recognitionDrawerFilter.value = filter
+  recognitionNavNonce.value += 1
+  recognitionDrawerOpen.value = true
+  void nextTick(() => {
+    recognitionSectionRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
 const reviewHistory = ref(false)
 const groupName = ref('')
 const confirmHide = ref(false)
@@ -694,14 +707,21 @@ const formatEntries = computed(() => {
     .slice(0, 7)
 })
 
-const durationPct = computed(() => {
-  if (props.durationJob?.state !== 'running' && props.health && props.health.durationMissingCount === 0) {
-    return 100
+const durationUnresolvedCount = computed(() => props.health?.durationUnresolvedCount ?? 0)
+const durationPct = computed<number | null>(() => {
+  if (props.durationJob?.state === 'running') {
+    const total = props.durationJob.totalTracks ?? 0
+    if (total <= 0) return null
+    return Math.min(100, Math.round(((props.durationJob.cachedCount ?? 0) / total) * 100))
   }
-  const total = props.durationJob?.totalTracks ?? props.health?.effectivePlayableTracks ?? 0
-  const cached = props.durationJob?.cachedCount ?? props.health?.durationResolvedCount ?? 0
-  if (total <= 0) return 0
-  return Math.min(100, Math.round((cached / total) * 100))
+  const h = props.health
+  if (!h) return null
+  const resolved = h.durationResolvedCount ?? 0
+  const missing = h.durationMissingCount ?? 0
+  const unresolved = h.durationUnresolvedCount ?? 0
+  const total = resolved + missing + unresolved
+  if (total <= 0) return null
+  return Math.min(100, Math.round((resolved / total) * 100))
 })
 
 const wholeDiscUnmarked = computed(() => {
@@ -912,6 +932,7 @@ const autoPipeline = computed(() => bgSnapshot.value?.autoPipeline ?? null)
 const acousticModel = computed(() => bgSnapshot.value?.acousticModel ?? null)
 
 const scanTask = computed(() => bgTasks.value.find(t => t.id === 'library-scan') ?? null)
+const releaseRecognitionTask = computed(() => bgTasks.value.find(t => t.id === 'release-recognition') ?? null)
 const loudnessTask = computed(() => bgTasks.value.find(t => t.id === 'loudness-scan') ?? null)
 const acousticTask = computed(() => bgTasks.value.find(t => t.id === 'acoustic-index') ?? null)
 
@@ -947,18 +968,50 @@ const acousticPct = computed(() => {
 })
 const acousticPendingCount = computed(() => acousticModel.value?.pendingTrackCount ?? 0)
 
-const artworkPct = computed(() => {
+const artworkPct = computed<number | null>(() => {
   const h = props.health
-  if (!h || h.artworkTotalBindings <= 0) return 100
+  if (!h || h.artworkTotalBindings <= 0) return null
   return Math.min(100, Math.round(((h.artworkTotalBindings - h.artworkMissingCount) / h.artworkTotalBindings) * 100))
 })
 
-const lyricsPct = computed(() => {
+const lyricsPct = computed<number | null>(() => {
   const h = props.health
-  if (!h) return 100
+  if (!h) return null
   const totalVocal = h.lyricsFilledCount + h.missingLyricsCount + (h.lyricsUncheckedCount ?? 0)
-  if (totalVocal <= 0) return 100
+  if (totalVocal <= 0) return null
   return Math.min(100, Math.round((h.lyricsFilledCount / totalVocal) * 100))
+})
+
+const recognitionSummary = computed(() => props.health?.recognitionSummary)
+const recognitionCheckedTotal = computed(() => {
+  const s = recognitionSummary.value
+  if (!s) return 0
+  if (typeof s.activeCheckedTotal === 'number') return s.activeCheckedTotal
+  return s.exactEdition + s.releaseGroup + s.localCurated + s.conflictPending + s.unmatched + s.independentLocal
+})
+const recognitionExactCount = computed(() => {
+  const s = recognitionSummary.value
+  if (!s) return 0
+  return typeof s.activeExactEdition === 'number' ? s.activeExactEdition : s.exactEdition
+})
+const recognitionConflictCount = computed(() => {
+  const s = recognitionSummary.value
+  if (!s) return 0
+  return typeof s.activeConflictPending === 'number' ? s.activeConflictPending : s.conflictPending
+})
+const recognitionDenominator = computed(() => {
+  const dirs = props.health?.albumDirs ?? 0
+  if (dirs <= 0 && recognitionCheckedTotal.value <= 0) return 0
+  return Math.max(dirs, recognitionCheckedTotal.value)
+})
+const recognitionPct = computed<number | null>(() => {
+  const denom = recognitionDenominator.value
+  if (denom <= 0) return null
+  return Math.min(100, Math.round((recognitionCheckedTotal.value / denom) * 100))
+})
+const semanticStageNumber = computed(() => {
+  const idx = pipelineStageRows.value.findIndex(s => s.id === 'semantic-tagging')
+  return idx >= 0 ? idx + 1 : 8
 })
 
 const autoPendingStepCount = computed(() => {
@@ -966,6 +1019,7 @@ const autoPendingStepCount = computed(() => {
   let n = 0
   if (autoRulesPendingTotal.value > 0) n += 1
   if ((h?.durationMissingCount ?? 0) > 0) n += 1
+  if (h && h.albumDirs > 0 && recognitionCheckedTotal.value < h.albumDirs) n += 1
   if (loudnessPendingCount.value > 0) n += 1
   if (acousticModel.value?.state === 'ready' && acousticPendingCount.value > 0) n += 1
   if ((h?.artworkMissingCount ?? 0) > 0) n += 1
@@ -1077,6 +1131,21 @@ const manualActionCards = computed<ManualActionCard[]>(() => {
   }
 
   // B. 机器拿不准 / 源文件异常（需人眼拍板）
+  if (recognitionConflictCount.value > 0) {
+    const conflicts = recognitionConflictCount.value
+    list.push({
+      id: 'release-conflicts',
+      group: 'human-review',
+      kicker: '发行版次冲突 · 仅写私有库',
+      title: '多版本 / 实体版次待确认',
+      countText: `${conflicts} 张待确认`,
+      description: '存在地区、压盘年份、多发行组或分组待核冲突，系统已自动保守挂起并保留本地播放；点击逐张选择即可。',
+      tone: 'warn',
+      primaryLabel: `逐张对比确认 (${conflicts})`,
+      onPrimary: () => openRecognitionPanel('conflict_pending'),
+    })
+  }
+
   if (h.overlappingRootsCount > 0) {
     list.push({
       id: 'overlapping-roots',
@@ -1184,12 +1253,38 @@ const overallBanner = computed(() => {
   if (isPipelineRunning.value) {
     const done = autoPipeline.value?.completedStages ?? 0
     const skipped = autoPipeline.value?.stages.filter(s => s.state === 'skipped').length ?? 0
-    const total = autoPipeline.value?.totalStages ?? 7
+    const settled = done + skipped
+    const total = autoPipeline.value?.totalStages ?? 8
+    const currentIdx = autoPipeline.value?.stages.findIndex(s => s.id === autoPipeline.value?.currentStageId) ?? -1
+    const currentStage = currentIdx >= 0 ? autoPipeline.value?.stages[currentIdx] : undefined
+    const yielding = Boolean(bgSnapshot.value?.yieldingReason)
+    const recLive = autoPipeline.value?.currentStageId === 'release-recognition' && releaseRecognitionTask.value?.state === 'running'
+      ? releaseRecognitionTask.value.detail
+      : ''
+    const subtitleDetail = recLive
+      ? `实时进度：${recLive}（已完成 ${done} · 跳过 ${skipped} / 共 ${total} 步，断点自动保存）`
+      : currentStage?.detail && currentStage.detail !== '正在处理本批曲目'
+        ? `${currentStage.detail}（已完成 ${done} · 跳过 ${skipped} / 共 ${total} 步）`
+        : `1A 空闲自动续批存量与新歌，2B 高置信精确版写入 Mousa 私有库且全量可撤回（已过 ${settled}/${total} 步）。`
     return {
       tone: 'is-running',
-      badge: `完成 ${done}/${total} · 跳过 ${skipped}`,
-      title: autoPipeline.value?.summary || '正在静默执行 7 步后台自动流水线…',
-      subtitle: '结果保存在 Mousa 私有库。播放和声学测量优先，空闲后自动继续。',
+      badge: yielding
+        ? '播放/测量优先 · 已让路'
+        : currentIdx >= 0
+          ? `自动整理运行中 · 第 ${currentIdx + 1}/${total} 步`
+          : `自动整理运行中 (${settled}/${total})`,
+      title: yielding ? '正在播放或声学测量，重任务已自动让路' : (autoPipeline.value?.summary || '正在静默执行 8 步后台自动流水线…'),
+      subtitle: yielding
+        ? '当前断点已保存，播放或测量结束后自动接续（已完成 ' + done + '/' + total + ' · 跳过 ' + skipped + '）。'
+        : subtitleDetail,
+    }
+  }
+  if (autoPipeline.value?.userPaused) {
+    return {
+      tone: 'is-warn',
+      badge: '已手动暂停',
+      title: '后台自动整理已手动暂停（断点已保留）',
+      subtitle: '播放结束或重启不会自行恢复，点击「恢复自动整理」即可从断点接续。',
     }
   }
   if (isPipelineArmed.value) {
@@ -1276,17 +1371,35 @@ const pipelineStageRows = computed(() => {
       id: 'duration-scan',
       step: '02',
       label: '精确时长与采样率扫头',
-      scope: '64KB 只读',
+      scope: '64KB 只读 + MP4 索引寻址',
       ...liveState(
         'duration-scan',
-        (h?.durationMissingCount ?? 0) === 0,
-        `待补扫 ${(h?.durationMissingCount ?? 0).toLocaleString()} 首（当前 ${durationPct.value}%）`,
-        `全库时长已就绪 (${durationPct.value}%)`,
+        durationPct.value !== null && (h?.durationMissingCount ?? 0) === 0 && durationUnresolvedCount.value === 0,
+        durationPct.value === null
+          ? '时长覆盖率未统计'
+          : (h?.durationMissingCount ?? 0) > 0
+            ? `待补扫 ${(h?.durationMissingCount ?? 0).toLocaleString()} 首${durationUnresolvedCount.value > 0 ? ` · 无法读头 ${durationUnresolvedCount.value.toLocaleString()} 首` : ''}（当前 ${durationPct.value}%）`
+            : `待补 0 首 · 另有 ${durationUnresolvedCount.value.toLocaleString()} 首无法读头待核查（有效 ${durationPct.value}%）`,
+        `全库时长已就绪 (${durationPct.value ?? 0}%)`,
+      ),
+    },
+    {
+      id: 'release-recognition',
+      step: '03',
+      label: '整张发行识别',
+      scope: 'CUE / 日志 / 多源 · 私有库',
+      ...liveState(
+        'release-recognition',
+        !!h && recognitionDenominator.value > 0 && recognitionCheckedTotal.value >= recognitionDenominator.value && (recognitionSummary.value?.retryPending ?? 0) === 0,
+        recognitionSummary.value
+          ? `已核验 ${recognitionCheckedTotal.value.toLocaleString()} 单元 · 精确版 ${recognitionExactCount.value} · 待确认 ${recognitionConflictCount.value}${recognitionSummary.value.retryPending ? ` · 待重试 ${recognitionSummary.value.retryPending}` : ''}`
+          : '空闲时自动核对 CUE、抓轨日志与多源发行版次',
+        `已覆盖 ${recognitionCheckedTotal.value.toLocaleString()} 单元（精确版 ${recognitionExactCount.value} · 待确认 ${recognitionConflictCount.value}）`,
       ),
     },
     {
       id: 'loudness-scan',
-      step: '03',
+      step: '04',
       label: '响度分析 (EBU R128)',
       scope: '只读 · 私有库',
       ...liveState(
@@ -1298,7 +1411,7 @@ const pipelineStageRows = computed(() => {
     },
     {
       id: 'acoustic-index',
-      step: '04',
+      step: '05',
       label: '声学向量与 9×55 流派索引',
       scope: 'CoreML ANE · 仅算新歌',
       ...liveState(
@@ -1312,31 +1425,35 @@ const pipelineStageRows = computed(() => {
     },
     {
       id: 'artwork-batch',
-      step: '05',
+      step: '06',
       label: '高置信专辑封面补齐',
       scope: '五重验真 · 仅存私有库',
       ...liveState(
         'artwork-batch',
-        (h?.artworkMissingCount ?? 0) === 0,
-        `待自动验真 ${(h?.artworkMissingCount ?? 0).toLocaleString()} 张缺图（覆盖率 ${artworkPct.value}%）`,
-        `封面缺图已清零 (${artworkPct.value}%)`,
+        artworkPct.value !== null && (h?.artworkMissingCount ?? 0) === 0,
+        artworkPct.value === null
+          ? '封面覆盖率未统计（待建立封面绑定）'
+          : `待自动验真 ${(h?.artworkMissingCount ?? 0).toLocaleString()} 张缺图（覆盖率 ${artworkPct.value}%）`,
+        `封面缺图已清零 (${artworkPct.value ?? 0}%)`,
       ),
     },
     {
       id: 'lyrics-batch',
-      step: '06',
+      step: '07',
       label: '高置信同步歌词补齐',
       scope: '五路多源 · 仅存私有库',
       ...liveState(
         'lyrics-batch',
-        !!h && !h.missingLyricsCount && !h.lyricsUncheckedCount,
-        `待检索 ${(h?.missingLyricsCount ?? 0).toLocaleString()} 首，待核对 ${(h?.lyricsUncheckedCount ?? 0).toLocaleString()} 首（线索覆盖率 ${lyricsPct.value}%）`,
-        `已核对曲目均有歌词线索 (${lyricsPct.value}%)`,
+        lyricsPct.value !== null && !!h && !h.missingLyricsCount && !h.lyricsUncheckedCount,
+        lyricsPct.value === null
+          ? '歌词覆盖率未统计'
+          : `待检索 ${(h?.missingLyricsCount ?? 0).toLocaleString()} 首，待核对 ${(h?.lyricsUncheckedCount ?? 0).toLocaleString()} 首（线索覆盖率 ${lyricsPct.value}%）`,
+        `已核对曲目均有歌词线索 (${lyricsPct.value ?? 0}%)`,
       ),
     },
     {
       id: 'semantic-tagging',
-      step: '07',
+      step: '08',
       label: '声学语义标签同步（CLAP 盘活）',
       scope: '零解码 · 反哺频道与私藏',
       ...liveState(
@@ -1369,6 +1486,12 @@ async function startOrStopAutoPipeline(): Promise<void> {
   }
 }
 
+watch(isPipelineRunning, (running, wasRunning) => {
+  if (wasRunning && !running && !props.quickMode) {
+    emit('refresh')
+  }
+})
+
 onMounted(() => {
   if (props.quickMode) return
   if (!props.health && !props.healthLoading) {
@@ -1382,10 +1505,10 @@ onMounted(() => {
   <section ref="topRef" class="view gov-view" :class="{ 'quick-correction': quickMode }" :aria-labelledby="quickMode ? undefined : 'gov-heading'">
     <template v-if="!quickMode">
     <nav class="manual-tabs" aria-label="媒体处理工作区">
-      <button type="button" class="gov-btn-subtle" :aria-pressed="!inboxOpen" @click="inboxOpen=false">曲库管理</button>
-      <button type="button" class="gov-btn-subtle" :aria-pressed="inboxOpen" @click="inboxOpen=true">新歌入库预检台</button>
+      <button type="button" class="gov-btn-subtle" :aria-pressed="activeWorkspace==='governance'" @click="activeWorkspace='governance'">媒体处理总控台</button>
+      <button type="button" class="gov-btn-subtle" :aria-pressed="activeWorkspace==='ingest'" @click="activeWorkspace='ingest'">新歌入库</button>
     </nav>
-    <IngestWorkbench v-if="inboxOpen"/>
+    <IngestWorkbench v-if="activeWorkspace==='ingest'"/>
     <template v-else>
         <details v-if="corrections?.state.value.hidden?.length">
           <summary>已隐藏曲目（{{ corrections.state.value.hidden.length }}）</summary>
@@ -1409,13 +1532,13 @@ onMounted(() => {
           <span>{{ isScanningNow ? '扫描新歌中…' : '扫描新歌' }}</span>
         </button>
         <button
-          v-if="backgroundEngines && (isPipelineRunning || isPipelineArmed || autoPendingStepCount > 0)"
+          v-if="backgroundEngines"
           type="button"
           :class="isPipelineRunning || isPipelineArmed ? 'gov-btn-subtle' : 'gov-btn-primary'"
           :disabled="backgroundEngines.busy.value"
           @click="startOrStopAutoPipeline"
         >
-          <span>{{ isPipelineRunning || isPipelineArmed ? '停止本批处理' : `一键补齐后台项 (${autoPendingStepCount})` }}</span>
+          <span>{{ isPipelineRunning || isPipelineArmed ? '暂停自动整理' : autoPipeline?.userPaused ? '恢复自动整理' : '启动自动整理' }}</span>
         </button>
         <button type="button" class="gov-btn-ghost" :disabled="snapshotSyncBusy" @click="snapshotModalOpen = true">
           <span>双机同步</span>
@@ -1457,6 +1580,9 @@ onMounted(() => {
             <h2 id="gov-heading">媒体处理中心</h2>
             <span class="mpc-status-pill" :class="overallBanner.tone">{{ overallBanner.badge }}</span>
             <span class="gov-guard-pill">WAV 原格式保护 · 自动流程绝不改写 NAS 原文件</span>
+            <span v-if="health?.suppressedTracksCount" class="gov-guard-pill">
+              已隔离/隐藏 {{ health.suppressedTracksCount.toLocaleString() }} 条（封存可核验 · 不参与改写）
+            </span>
           </div>
           <p class="mpc-verdict">{{ overallBanner.title }}</p>
           <p class="mpc-subcopy">{{ overallBanner.subtitle }}</p>
@@ -1469,8 +1595,8 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- 5 项全库处理覆盖率条 -->
-      <div v-if="health" class="mpc-coverage-grid" aria-label="全库 5 项处理覆盖率">
+      <!-- 6 项全库处理覆盖率条 -->
+      <div v-if="health" class="mpc-coverage-grid" aria-label="全库 6 项处理覆盖率">
         <div class="mpc-cov-item">
           <div class="mpc-cov-head">
             <span>① 曲目与标签规则</span>
@@ -1485,23 +1611,53 @@ onMounted(() => {
               :style="{ width: `${autoRulesPendingTotal === 0 ? 100 : Math.max(12, 100 - Math.min(88, Math.round((autoRulesPendingTotal / Math.max(1, health.effectivePlayableTracks)) * 100)))}%` }"
             ></div>
           </div>
-          <small>{{ health.effectivePlayableTracks.toLocaleString() }} 首曲目 · {{ health.albumDirs.toLocaleString() }} 张专辑</small>
+          <small>{{ health.effectivePlayableTracks.toLocaleString() }} 首在用曲目 · {{ health.albumDirs.toLocaleString() }} 张专辑</small>
         </div>
 
         <div class="mpc-cov-item">
           <div class="mpc-cov-head">
             <span>② 精确时长扫头</span>
-            <strong :class="health.durationMissingCount === 0 ? 'is-ok' : 'is-warn'">{{ durationPct }}%</strong>
+            <strong :class="durationPct !== null && health.durationMissingCount === 0 && durationUnresolvedCount === 0 ? 'is-ok' : 'is-warn'">
+              {{ durationPct === null ? '未统计' : `${durationPct}%` }}
+            </strong>
           </div>
           <div class="mpc-cov-bar">
-            <div class="mpc-cov-fill" :class="health.durationMissingCount === 0 ? 'is-ok' : 'is-running'" :style="{ width: `${durationPct}%` }"></div>
+            <div class="mpc-cov-fill" :class="durationPct !== null && health.durationMissingCount === 0 && durationUnresolvedCount === 0 ? 'is-ok' : 'is-running'" :style="{ width: `${durationPct ?? 0}%` }"></div>
           </div>
-          <small>{{ health.durationMissingCount === 0 ? '全部已就绪' : `剩余 ${health.durationMissingCount.toLocaleString()} 首` }}</small>
+          <small>
+            {{ durationPct === null
+              ? '尚无时长统计'
+              : health.durationMissingCount === 0 && durationUnresolvedCount === 0
+                ? '全部已就绪'
+                : health.durationMissingCount > 0
+                  ? `待补 ${health.durationMissingCount.toLocaleString()} 首${durationUnresolvedCount > 0 ? ` · 无法读头 ${durationUnresolvedCount.toLocaleString()} 首` : ''}`
+                  : `另有 ${durationUnresolvedCount.toLocaleString()} 首无法读头（待核查）` }}
+          </small>
+        </div>
+
+        <div class="mpc-cov-item is-clickable" @click="openRecognitionPanel(recognitionConflictCount > 0 ? 'conflict_pending' : 'all')">
+          <div class="mpc-cov-head">
+            <span>③ 整专发行识别</span>
+            <strong :class="releaseRecognitionTask?.state === 'running' ? 'is-ok' : recognitionPct === null ? 'is-warn' : recognitionConflictCount > 0 || recognitionExactCount === 0 ? 'is-warn' : 'is-ok'">
+              {{ releaseRecognitionTask?.state === 'running'
+                ? `运行中 · ${recognitionPct ?? 0}% · 精确 ${recognitionExactCount.toLocaleString()}`
+                : recognitionPct === null ? '未统计' : `已查 ${recognitionPct}% · 精确 ${recognitionExactCount.toLocaleString()}` }}
+            </strong>
+          </div>
+          <div class="mpc-cov-bar">
+            <div class="mpc-cov-fill" :class="releaseRecognitionTask?.state === 'running' ? 'is-running' : recognitionConflictCount > 0 ? 'is-warn' : recognitionExactCount > 0 ? 'is-ok' : 'is-running'" :style="{ width: `${recognitionPct ?? 0}%` }"></div>
+          </div>
+          <small v-if="releaseRecognitionTask?.state === 'running' && releaseRecognitionTask.detail">
+            正在核验：{{ releaseRecognitionTask.detail }} · 库内已核 {{ recognitionCheckedTotal.toLocaleString() }}/{{ recognitionDenominator.toLocaleString() }} 单元
+          </small>
+          <small v-else>
+            已核验 {{ recognitionCheckedTotal.toLocaleString() }}/{{ recognitionDenominator.toLocaleString() }} 单元（{{ (health.albumDirs ?? 0).toLocaleString() }} 目录）· 精确版 {{ recognitionExactCount.toLocaleString() }} · 发行组 {{ (recognitionSummary?.releaseGroup ?? 0).toLocaleString() }} · 待确认 {{ recognitionConflictCount.toLocaleString() }} · 未收录 {{ (recognitionSummary?.unmatched ?? 0).toLocaleString() }}<template v-if="recognitionSummary?.retryPending"> · 待重试 {{ recognitionSummary.retryPending }}</template><template v-if="recognitionSummary?.archivedOrHiddenCount"> · 已隐藏历史 {{ recognitionSummary.archivedOrHiddenCount }}</template>
+          </small>
         </div>
 
         <div class="mpc-cov-item">
           <div class="mpc-cov-head">
-            <span>③ 响度分析 EBU R128</span>
+            <span>④ 响度分析 EBU R128</span>
             <strong :class="loudnessTask?.total && loudnessPendingCount === 0 ? 'is-ok' : 'is-warn'">{{ loudnessTask?.total ? loudnessPct + '%' : '待检查' }}</strong>
           </div>
           <div class="mpc-cov-bar">
@@ -1512,7 +1668,7 @@ onMounted(() => {
 
         <div class="mpc-cov-item">
           <div class="mpc-cov-head">
-            <span>④ 声学向量与流派</span>
+            <span>⑤ 声学向量与流派</span>
             <strong :class="acousticModel?.state === 'ready' && acousticPendingCount === 0 ? 'is-ok' : 'is-warn'">
               {{ acousticModel?.state === 'ready' ? `${acousticPct}%` : '未装模型' }}
             </strong>
@@ -1531,16 +1687,15 @@ onMounted(() => {
 
         <div class="mpc-cov-item">
           <div class="mpc-cov-head">
-            <span>⑤ 封面与歌词线索</span>
-            <strong :class="health.artworkMissingCount === 0 && health.missingLyricsCount === 0 && !health.lyricsUncheckedCount ? 'is-ok' : 'is-warn'">
-              图 {{ artworkPct }}% · 词 {{ lyricsPct }}%
+            <span>⑥ 封面与歌词</span>
+            <strong :class="artworkPct !== null && lyricsPct !== null && health.artworkMissingCount === 0 && health.missingLyricsCount === 0 && !health.lyricsUncheckedCount ? 'is-ok' : 'is-warn'">
+              图 {{ artworkPct === null ? '未统计' : `${artworkPct}%` }} · 词 {{ lyricsPct === null ? '未统计' : `${lyricsPct}%` }}
             </strong>
           </div>
           <div class="mpc-cov-bar">
-            <div class="mpc-cov-fill" :class="health.artworkMissingCount === 0 && health.missingLyricsCount === 0 && !health.lyricsUncheckedCount ? 'is-ok' : 'is-warn'" :style="{ width: `${Math.round((artworkPct + lyricsPct) / 2)}%` }"></div>
+            <div class="mpc-cov-fill" :class="artworkPct !== null && lyricsPct !== null && health.artworkMissingCount === 0 && health.missingLyricsCount === 0 && !health.lyricsUncheckedCount ? 'is-ok' : 'is-warn'" :style="{ width: `${artworkPct === null && lyricsPct === null ? 0 : Math.round(((artworkPct ?? 0) + (lyricsPct ?? 0)) / (artworkPct !== null && lyricsPct !== null ? 2 : 1))}%` }"></div>
           </div>
-          <small>缺图 {{ health.artworkMissingCount }} 张 · 缺词 {{ health.missingLyricsCount.toLocaleString() }} 首 · 待核对 {{ (health.lyricsUncheckedCount ?? 0).toLocaleString() }} 首</small>
-          <small>同名文件 {{ (health.lyricsLocalLrcCount ?? 0).toLocaleString() }} · 内嵌标记 {{ (health.lyricsEmbeddedCount ?? 0).toLocaleString() }} · 私有库 {{ (health.lyricsPrivateDbCount ?? 0).toLocaleString() }}</small>
+          <small>封面（分母 {{ health.artworkTotalBindings.toLocaleString() }} 张）：缺图 {{ health.artworkMissingCount }} · 歌词（有线索 {{ health.lyricsFilledCount.toLocaleString() }}）：缺词 {{ health.missingLyricsCount.toLocaleString() }} · 待核对 {{ (health.lyricsUncheckedCount ?? 0).toLocaleString() }}</small>
         </div>
       </div>
     </header>
@@ -1631,7 +1786,7 @@ onMounted(() => {
             :disabled="backgroundEngines.busy.value"
             @click="startOrStopAutoPipeline"
           >
-            {{ isPipelineRunning || isPipelineArmed ? '停止本批处理' : autoPendingStepCount > 0 ? `一键运行剩余 ${autoPendingStepCount} 步` : '重新核验全部 7 步' }}
+            {{ isPipelineRunning || isPipelineArmed ? '暂停自动整理' : autoPipeline?.userPaused ? '恢复自动整理' : autoPendingStepCount > 0 ? `启动 8 步自动整理 (${autoPendingStepCount})` : '重新核验全部 8 步' }}
           </button>
         </div>
       </div>
@@ -1641,7 +1796,8 @@ onMounted(() => {
           v-for="stage in pipelineStageRows"
           :key="stage.id"
           class="mpc-stage-card"
-          :class="`is-${stage.state}`"
+          :class="[`is-${stage.state}`, { 'is-clickable': stage.id === 'release-recognition' }]"
+          @click="stage.id === 'release-recognition' ? openRecognitionPanel('all') : undefined"
         >
           <div class="mpc-stage-top">
             <span class="mpc-stage-num">{{ stage.step }}</span>
@@ -1652,6 +1808,32 @@ onMounted(() => {
           <p>{{ stage.detail }}</p>
         </li>
       </ol>
+
+      <!-- 内嵌发行识别与冲突拍板抽屉（总控台内直接查看/决策，无需切到第三个顶栏页） -->
+      <details
+        ref="recognitionSectionRef"
+        class="mpc-drawer"
+        :open="recognitionDrawerOpen || recognitionConflictCount > 0"
+        @toggle="recognitionDrawerOpen = ($event.currentTarget as HTMLDetailsElement).open"
+      >
+        <summary>
+          <span>
+            <strong>整张发行识别台账与版次待确认</strong>
+            <small>
+              已核验 {{ recognitionCheckedTotal.toLocaleString() }} 单元 · 精确版 {{ recognitionExactCount }} · 待确认 {{ recognitionConflictCount }}
+              · 含 1A/2B 策略开关与数据源配置
+            </small>
+          </span>
+        </summary>
+        <div class="mpc-drawer-body">
+          <ReleaseRecognitionWorkbench
+            :embedded="true"
+            :initial-state-filter="recognitionDrawerFilter"
+            :navigation-nonce="recognitionNavNonce"
+            @updated="emit('refresh')"
+          />
+        </div>
+      </details>
 
       <!-- 折叠面板 A：已完成规则与常用维护工具（不平时抢视线） -->
       <details class="mpc-drawer">
@@ -1705,7 +1887,7 @@ onMounted(() => {
       >
         <summary>
           <span>
-            <strong>算力核心调度、CLAP 模型与 9 引擎明细</strong>
+            <strong>算力核心调度、CLAP 模型与 10 引擎明细</strong>
             <small>
               {{ bgSnapshot?.effectiveWorkers ? `当前生效 ${bgSnapshot.effectiveWorkers} 核` : '调节 CPU 核数' }}
               · {{ acousticModel?.state === 'ready' ? 'CLAP FP16 已就绪' : 'CLAP 模型未安装' }}
@@ -1738,7 +1920,7 @@ onMounted(() => {
         <summary>
           <span>
             <strong>声学语义标签（CLAP 盘活）</strong>
-            <small>零重算释放场景/乐器/氛围标签，已接入后台第 7 步自动同步，反哺 11 大本地频道与今日私藏；支持直接播放与存歌单</small>
+            <small>零重算释放场景/乐器/氛围标签，已接入后台第 {{ semanticStageNumber }} 步自动同步，反哺 11 大本地频道与今日私藏；支持直接播放与存歌单</small>
           </span>
         </summary>
         <div class="mpc-drawer-body">
@@ -2591,6 +2773,9 @@ onMounted(() => {
           <span>共切分：<strong>{{ cueSplitPreview.totalTracks }} 首单曲</strong></span>
           <span v-if="cueSplitPreview.alreadyExistingCount > 0">目录已存在（跳过不覆盖）：<strong>{{ cueSplitPreview.alreadyExistingCount }} 首</strong></span>
         </div>
+        <p v-if="health?.sourceWriteEnabled === false" class="gov-banner is-error" role="status">
+          当前「源文件写入」权限未开启，执行无损分轨会先被保护拦截。请先前往「设置 → 高级 → 资料整理 → 音乐文件写入」勾选「允许修改源文件」后再确认。
+        </p>
         <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
 
         <label class="gov-overwrite-toggle">
@@ -2643,6 +2828,9 @@ onMounted(() => {
           </div>
           <button type="button" class="gov-btn-ghost" :disabled="virtualCueApplying" @click="emit('close-virtual-cue')">关闭</button>
         </header>
+        <p v-if="health?.sourceWriteEnabled === false" class="gov-banner is-error" role="status">
+          当前「源文件写入」权限未开启，你可以先检索曲目表和预览切点；正式分轨前请先前往「设置 → 高级 → 资料整理 → 音乐文件写入」勾选「允许修改源文件」。
+        </p>
         <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
 
         <!-- 步骤 1：选择官方专辑曲目表 -->
@@ -3220,10 +3408,15 @@ onMounted(() => {
 }
 .mpc-coverage-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
   padding-top: 14px;
   border-top: 1px solid var(--mb-divider, rgba(255, 255, 255, 0.08));
+}
+@media (max-width: 820px) {
+  .mpc-coverage-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .mpc-cov-item {
   display: grid;
@@ -3231,6 +3424,15 @@ onMounted(() => {
   padding: 10px 12px;
   border-radius: 12px;
   background: rgba(128, 128, 128, 0.07);
+  transition: background 150ms ease, border-color 150ms ease;
+  border: 1px solid transparent;
+}
+.mpc-cov-item.is-clickable {
+  cursor: pointer;
+}
+.mpc-cov-item.is-clickable:hover {
+  background: rgba(128, 128, 128, 0.13);
+  border-color: var(--mb-glass-border, rgba(255, 255, 255, 0.16));
 }
 .mpc-cov-head {
   display: flex;
@@ -3383,6 +3585,14 @@ onMounted(() => {
   border-radius: 13px;
   border: 1px solid var(--mb-glass-border, rgba(255, 255, 255, 0.08));
   background: rgba(128, 128, 128, 0.05);
+  transition: background 150ms ease, border-color 150ms ease;
+}
+.mpc-stage-card.is-clickable {
+  cursor: pointer;
+}
+.mpc-stage-card.is-clickable:hover {
+  background: rgba(128, 128, 128, 0.11);
+  border-color: var(--mb-glass-border, rgba(255, 255, 255, 0.2));
 }
 .mpc-stage-card.is-running {
   border-color: rgba(59, 130, 246, 0.45);

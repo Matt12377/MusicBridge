@@ -15,6 +15,7 @@ export const BACKGROUND_TASK_IDS = [
   'library-scan',
   'artwork-queue',
   'duration-scan',
+  'release-recognition',
   'loudness-scan',
   'lyrics-batch',
   'cue-split-batch',
@@ -137,6 +138,7 @@ export interface AcousticModelRuntimeSnapshot {
 export const MEDIA_AUTO_PIPELINE_STAGE_IDS = [
   'rules-normalize',
   'duration-scan',
+  'release-recognition',
   'loudness-scan',
   'acoustic-index',
   'artwork-batch',
@@ -168,6 +170,9 @@ export interface MediaAutoPipelineSnapshot {
   totalStages: number;
   stages: readonly MediaAutoPipelineStageSnapshot[];
   summary: string;
+  userPaused?: boolean;
+  backfillRemaining?: number;
+  retryPendingCount?: number;
   startedAt?: number;
   finishedAt?: number;
   updatedAt: number;

@@ -6,7 +6,35 @@ import { matchingStyle, type VerifiedStyle, libraryBindings, loadFileEvidence, e
 import { IdleBackfill, type IdleLoudness } from './idle-backfill.js';
 import { warmPrivatePreview } from './local-cover-extractor.js';
 import { AutomaticRecognition } from './automatic-recognition.js';
-import { credible } from './recording-match.js';
+import { credible, hasFpcalc, placeholder } from './recording-match.js';
+import {
+  detectCrossCueSameSourceConflicts,
+  extractCueHardEvidence,
+  formatCueSafetyWarning,
+  probeDirectorySidecarDigestAsync,
+  readDirectoryCueSheetsReadonlyAsync,
+  readDirectoryCueSheetsReadonlySync,
+  readDirectoryRipLogsReadonly,
+  readDirectoryRipLogsReadonlyAsync,
+  readDirectorySidecarDigestAsync,
+  type CueHardEvidence,
+  type RipLogHardEvidence,
+} from './release-evidence.js';
+import { buildSuppressionKey } from './field-resolver.js';
+import {
+  normalizeAlbumDir,
+  organizeTracksIntoReleaseUnits,
+  type OrganizerTrackInput,
+  type ReleaseUnitCandidate,
+} from './release-organizer.js';
+import {
+  buildFieldPatchesFromRecognition,
+  recognizeReleaseUnit,
+  type ReleaseRecognitionCandidateSummary,
+  type ReleaseSourceHealthSnapshot,
+  type ReleaseSourceLookupPort,
+} from './release-matcher.js';
+import { createExternalReleaseLookupPort } from './release-sources.js';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -35,6 +63,8 @@ import type {
   LibraryGovernanceFixPreview,
   LibraryGovernanceFolderAlignPreview,
   LibraryGovernanceHealthReport,
+  LibraryGovernanceIngestRecognitionResult,
+  LibraryGovernanceIngestRecognitionTrackInput,
   LibraryGovernanceIssueItem,
   LibraryGovernanceIssuePage,
   LibraryGovernanceLyricsBatchJobStatus,
@@ -45,6 +75,11 @@ import type {
   LibraryGovernanceOnlineAlbumCandidate,
   LibraryGovernanceOnlineAlbumTrack,
   LibraryGovernanceOnlineGenreEnrichJobStatus,
+  LibraryGovernanceRecognitionCandidateItem,
+  LibraryGovernanceRecognitionConfig,
+  LibraryGovernanceReleaseRecognitionItem,
+  LibraryGovernanceReleaseRecognitionJobStatus,
+  LibraryGovernanceReleaseRecognitionState,
   LibraryGovernanceRootSummary,
   LibraryGovernanceSacdExtractJobStatus,
   LibraryGovernanceSacdMasterRecord,
@@ -97,6 +132,7 @@ import { extractAlbumAndEdition, inferMissingTrackMetadata } from './path-metada
 import { audiophileEditionPriority } from '../recommendations/local-channel-recommender.js';
 import { buildLoudnessAlbumKey } from '../audio-engine/loudness-store.js';
 import { SOURCE_WRITES_OPERATION } from '../collection/local-source-writes-journal.js';
+import { LibraryGovernanceError } from './errors.js';
 import {
   LibraryGovernanceStore,
   normalizeArtistAliasKey,
@@ -153,9 +189,13 @@ interface RawTrack {
   rawTitle?: string;
   rawArtist?: string;
   rawAlbum?: string;
+  rawAlbumArtist?: string;
+  rawDiscNumber?: number;
+  rawTrackNumber?: number;
   rawYear?: number;
   rawDurationMs?: number;
   rawGenres?: readonly string[];
+  obsEvidenceSig?: string;
   support?: VerifiedStyle;
   hasOverride?: boolean;
   embeddedLyrics?: boolean;
@@ -290,6 +330,7 @@ interface GovernanceSnapshot {
   durationTargets: Array<{ assetId: string; relative: string; fullPath: string }>;
   rootsById: Map<string, RawRoot>;
   tracksById: Map<string, RawTrack>;
+  durationsByAssetId: Map<string, DurationCacheRecord>;
   rescuedCuePathByTrackId: Map<string, string>;
   multiEditionGroups: LibraryGovernanceMultiEditionGroup[];
   lrcTrackTargets: Array<{
@@ -532,11 +573,15 @@ export interface LibraryGovernanceServiceOptions {
   onGovernanceMutated?: (() => void) | undefined;
   onLyricsConfirmed?: ((trackId: string) => void) | undefined;
   fetchImpl?: typeof fetch | undefined;
+  /** Optional deterministic release lookup port override (used for offline benchmarks and isolated tests). */
+  releaseLookupPort?: ReleaseSourceLookupPort | undefined;
   /**
    * Audit #06: Controls whether governance is permitted to write/overwrite files inside user music directories.
    * Defaults to reading the latest `SOURCE_WRITES_V1` policy from `collection.v1.sqlite` (fail-closed: `false`).
    */
   isSourceWriteEnabled?: (() => boolean) | undefined;
+  /** Optional host-level online recognition permission check (defaults to `recognition-online.enabled` beside collection DB). */
+  isOnlineAllowed?: (() => boolean) | undefined;
   /** Directory inside Mousa's own app data for controlled-write backups, journal, and pure-DB artwork overrides. */
   sourceWriteControlDir?: string | undefined;
   /** Optional directory containing `recommendations-index/current.json` + `audio_features.v1.sqlite` for Layer-4 acoustic genre lookup. */
@@ -588,6 +633,19 @@ export class LibraryGovernanceService {
   private readonly onLyricsConfirmed?: ((trackId:string) => void) | undefined;
   private readonly onGovernanceMutated?: (() => void) | undefined;
   private readonly fetchImpl: typeof fetch;
+  private readonly releaseLookupPortOverride?: ReleaseSourceLookupPort | undefined;
+  private readonly onlineAllowedOverride?: (() => boolean) | undefined;
+  /** P0-3: 外部识别源凭据严禁明文写入 SQLite，仅由 Main safeStorage 保险库注入或驻留运行期内存。 */
+  private runtimeDiscogsToken = (process.env.MOUSA_DISCOGS_TOKEN ?? '').trim();
+  private runtimeAcoustIdKey = (process.env.MOUSA_ACOUSTID_KEY ?? '').trim();
+  private recognitionSecretBackend: 'safe_storage' | 'memory_only' = 'memory_only';
+  private lastSourceHealth: ReleaseSourceHealthSnapshot = {
+    musicbrainz: 'configured',
+    discogs: (process.env.MOUSA_DISCOGS_TOKEN ?? '').trim() ? 'configured' : 'unconfigured',
+    acoustid: (process.env.MOUSA_ACOUSTID_KEY ?? '').trim() ? 'configured' : 'unconfigured',
+    itunes: 'configured',
+    netease: 'unconfigured',
+  };
   private readonly lyricsResolver: MultiSourceLyricsResolver;
   private readonly isSourceWriteEnabledOverride?: (() => boolean) | undefined;
   private readonly sourceWriteControlDir: string;
@@ -676,6 +734,43 @@ export class LibraryGovernanceService {
     failedMasters: 0,
     updatedAt: Date.now(),
   };
+  private releaseRecognitionAbort: AbortController | null = null;
+  private releaseRecognitionPromise: Promise<void> | null = null;
+  private recognitionJobSeq = 0;
+  private activeRecognitionJobId = 0;
+  private recognitionUnitMutationEpoch = new Map<string, number>();
+  private recognitionCatalogGen = 0;
+  private lastHydrationMappingBySkeleton = new Map<
+    string,
+    {
+      kind: 'exact' | 'rekeyed' | 'merged' | 'split' | 'mapping_pending';
+      targets: ReleaseUnitCandidate[];
+      missingTrackIds: string[];
+      memberHash: string;
+    }
+  >();
+  private cachedRecognitionCatalog: {
+    cacheKey: string;
+    rootIdFilter: string;
+    units: ReleaseUnitCandidate[];
+    trackPathById: Map<string, string>;
+    dirFullPathByKey: Map<string, string>;
+    tracksByDirKey: Map<string, RawTrack[]>;
+    tracksById: Map<string, RawTrack>;
+    rootsById: Map<string, RawRoot>;
+  } | null = null;
+  private releaseRecognitionStatus: LibraryGovernanceReleaseRecognitionJobStatus = {
+    state: 'idle',
+    totalReleases: 0,
+    processedReleases: 0,
+    exactEditionCount: 0,
+    releaseGroupCount: 0,
+    localCuratedCount: 0,
+    conflictCount: 0,
+    unmatchedCount: 0,
+    skippedCount: 0,
+    updatedAt: Date.now(),
+  };
   private dirLrcStemsCache = new Map<string, Set<string>>();
   /** GV03: 记录单次目录读取失败的短时冷却（仅内存、不落盘），避免把瞬态不可读误固化为空 LRC 缓存。 */
   private lrcDirReadFailedUntil = new Map<string, number>();
@@ -706,6 +801,15 @@ export class LibraryGovernanceService {
     this.onGovernanceMutated = options.onGovernanceMutated;
     this.onLyricsConfirmed = options.onLyricsConfirmed;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.releaseLookupPortOverride = options.releaseLookupPort;
+    this.onlineAllowedOverride = options.isOnlineAllowed;
+    // P0-3: 启动时主动清理历史残留的明文密钥行（SQLite 零明文凭据）
+    this.store.deleteSetting('recognition_discogs_token');
+    this.store.deleteSetting('recognition_acoustid_key');
+    this.lastSourceHealth = {
+      ...this.lastSourceHealth,
+      netease: this.netease ? 'configured' : 'unconfigured',
+    };
     this.lyricsResolver = new MultiSourceLyricsResolver(this.fetchImpl, this.netease);
     this.isSourceWriteEnabledOverride = options.isSourceWriteEnabled;
     this.sourceWriteControlDir =
@@ -1035,8 +1139,9 @@ export class LibraryGovernanceService {
 
   private assertSourceWriteAllowed(actionLabel: string): void {
     if (!this.isSourceWriteEnabled()) {
-      throw new Error(
-        `受控源目录写入当前已关闭（${actionLabel}）：请先在「设置 → 本地曲库 → 允许修改源文件」开启受控写回授权后再修改曲库源目录。`,
+      throw new LibraryGovernanceError(
+        'INVENTORY_CONFLICT',
+        `受控源目录写入当前已关闭（${actionLabel}）：请先在「设置 → 高级 → 资料整理 → 音乐文件写入 → 允许修改源文件」开启受控写回授权后再操作。`,
       );
     }
   }
@@ -1337,6 +1442,8 @@ export class LibraryGovernanceService {
 
   invalidate(): void {
     this.cachedSnapshot = null;
+    this.cachedRecognitionCatalog = null;
+    this.recognitionCatalogGen += 1;
   }
 
   private automaticRecognition?: AutomaticRecognition;
@@ -1432,6 +1539,8 @@ export class LibraryGovernanceService {
     this.cueSplitAbortController?.abort();
     this.genreEnrichAbort?.abort();
     this.sacdExtractAbort?.abort();
+    this.activeRecognitionJobId = 0;
+    this.releaseRecognitionAbort?.abort();
     const pending = [
       this.preparingGenres,
       stoppingRecognition,
@@ -1441,6 +1550,7 @@ export class LibraryGovernanceService {
       this.lyricsBatchPromise,
       this.genreEnrichPromise,
       this.sacdExtractPromise,
+      this.releaseRecognitionPromise,
       this.lrcWarmPromise,
       this.snapshotDiskWarmPromise,
       this.snapshotBuildPromise,
@@ -1581,8 +1691,10 @@ export class LibraryGovernanceService {
         override_data: string | null;
       }>;
 
+      const suppressedIds = this.store.getSuppressedTrackIds();
       for (const r of trackRows) {
         if (bindings.get(r.root_id) === false) continue;
+        if (suppressedIds.has(r.id)) continue;
         const trackJson = safeJson<{ segment?: unknown }>(r.track_data, {});
         const assetJson = safeJson<{ size?: unknown; mtimeMs?: unknown; fileRevision?: string }>(r.asset_data, {});
         const obsJson = safeJson<{ fields?: Record<string, unknown> }>(r.obs_data, {});
@@ -1636,6 +1748,8 @@ export class LibraryGovernanceService {
               ? `${assetJson.size}:${Math.trunc(assetJson.mtimeMs)}`
               : undefined;
 
+        const obsEvidenceSig = this.computeTrackObsEvidenceSig(fields, ovJson.fields);
+
         yield {
           trackId: r.id,
           ...(r.override_data ? {hasOverride:true} : {}),
@@ -1656,6 +1770,7 @@ export class LibraryGovernanceService {
           ...(rawAlbum ? { rawAlbum } : {}),
           ...(rawYear !== undefined ? { rawYear } : {}),
           ...(rawDurationMs !== undefined ? { rawDurationMs } : {}),
+          obsEvidenceSig,
           ...(fileEvidence?.style && !r.override_data && !isCueSegment &&
               fileEvidence.style.root===r.root_id && fileEvidence.style.relative===r.relative &&
               fileEvidence.style.observation===r.obs_id ? {support:fileEvidence.style} : {}),
@@ -1668,12 +1783,25 @@ export class LibraryGovernanceService {
   }
 
   private decorateCachedSnapshot(snapshot: GovernanceSnapshot): GovernanceSnapshot {
+    const recSummary = this.store.getRecognitionSummaryCounts();
     return {
       ...snapshot,
       health: {
         ...snapshot.health,
+        suppressedTracksCount: this.store.getSuppressedTrackIds().size,
+        sourceWriteEnabled: this.isSourceWriteEnabled(),
+        recognitionSummary: {
+          exactEdition: recSummary.counts.exact_edition,
+          releaseGroup: recSummary.counts.release_group,
+          localCurated: recSummary.counts.local_curated,
+          conflictPending: recSummary.counts.conflict_pending,
+          unmatched: recSummary.counts.unmatched,
+          independentLocal: recSummary.counts.independent_local,
+          retryPending: recSummary.retryPending,
+        },
         lyricsLrcScanPendingDirs: this.lrcWarmRemainingDirs,
         durationJob: { ...this.durationJobStatus },
+        releaseRecognitionJob: this.getReleaseRecognitionStatus(),
         artworkBatchJob: { ...this.artworkBatchStatus },
         lyricsBatchJob: { ...this.lyricsBatchStatus },
         genreEnrichJob: { ...this.genreEnrichStatus },
@@ -1890,7 +2018,11 @@ export class LibraryGovernanceService {
     }
     yield;
 
-    if (scope && !rawTracks.length) throw new Error('本批曲目已变更或目录不可用');
+    if (scope && !rawTracks.length) {
+      const suppressedIds = this.store.getSuppressedTrackIds();
+      const allSuppressed = scope.tracks.size > 0 && [...scope.tracks].every((id) => suppressedIds.has(id));
+      if (!allSuppressed) throw new Error('本批曲目已变更或目录不可用');
+    }
     const rootsById = new Map(rawRoots.map(r => [r.rootId, r]));
     this.lastKnownRootsById = new Map(rootsById);
     const overlappedRootIds = new Set(rawRoots.filter(r => Boolean(r.overlappedByRootId)).map(r => r.rootId));
@@ -1905,6 +2037,7 @@ export class LibraryGovernanceService {
     const rootTrackCounts = new Map<string, number>();
     const formats: Record<string, number> = {};
     const dirFileCount = new Map<string, number>();
+    const activeUnitDirKeys = new Set<string>();
     const dirWholeDiscCount = new Map<string, number>();
     const dirArtists = new Map<string, Map<string, number>>();
     const dirAlbums = new Map<string, Map<string, number>>();
@@ -1921,6 +2054,9 @@ export class LibraryGovernanceService {
       formats[t.audioFormat] = (formats[t.audioFormat] ?? 0) + 1;
       if (!t.isCueSegment) {
         dirFileCount.set(t.dirKey, (dirFileCount.get(t.dirKey) ?? 0) + 1);
+        activeUnitDirKeys.add(t.dirKey);
+        const { albumDir } = normalizeAlbumDir(t.relative);
+        activeUnitDirKeys.add(`${t.rootId}\0${albumDir}`);
         const cueTracks = cueAssetTrackCounts.get(t.assetId) ?? 0;
         if (cueTracks >= 2) {
           dirWholeDiscCount.set(t.dirKey, (dirWholeDiscCount.get(t.dirKey) ?? 0) + 1);
@@ -2057,6 +2193,7 @@ export class LibraryGovernanceService {
     const INSTRUMENTAL_TITLE_RE = /\binstrumental\b|伴奏|纯音乐|純音樂|カラオケ|karaoke|(?:\b|\s)(?:overture|symphony|concerto|sonata|quartet|prelude|interlude)\b/iu;
     let durationResolvedCount = 0;
     let durationMissingCount = 0;
+    let durationUnresolvedCount = 0;
     const seenDurationAsset = new Set<string>();
     // 小库（<= 64 目录，如单元测试/小曲库）允许同步探测盘面；大 NAS 曲库严禁在播放/Roon 主事件循环同步读 SMB，
     // 全部交由异步后台预热并向正在播放的音频让行，彻底杜绝事件循环卡死触发 Roon 10 秒心跳断连。
@@ -2260,7 +2397,9 @@ export class LibraryGovernanceService {
       const isCheckedUnreadable = !hasDuration && durCached !== undefined && durCached.durationMs < 0;
       if (hasDuration) {
         durationResolvedCount += 1;
-      } else if (!isCheckedUnreadable) {
+      } else if (isCheckedUnreadable) {
+        durationUnresolvedCount += 1;
+      } else {
         durationMissingCount += 1;
         if (!t.isCueSegment && t.rootPath && !seenDurationAsset.has(t.assetId)) {
           seenDurationAsset.add(t.assetId);
@@ -3159,6 +3298,7 @@ export class LibraryGovernanceService {
       governedOverlayCount: overlays.size,
       durationResolvedCount,
       durationMissingCount,
+      durationUnresolvedCount,
       artworkTotalBindings,
       artworkMissingCount: buckets['missing-artwork'].length,
       artworkLowResCount: buckets['low-res-artwork'].length,
@@ -3178,9 +3318,28 @@ export class LibraryGovernanceService {
       sacdIsoMastersTotal: sacdMasters.length,
       sacdIsoLinkedDsfCount,
       sacdIsoPendingExtractCount,
+      suppressedTracksCount: this.store.getSuppressedTrackIds().size,
+      sourceWriteEnabled: this.isSourceWriteEnabled(),
+      recognitionSummary: (() => {
+        const s = this.store.getRecognitionSummaryCounts(activeUnitDirKeys);
+        return {
+          exactEdition: s.counts.exact_edition,
+          releaseGroup: s.counts.release_group,
+          localCurated: s.counts.local_curated,
+          conflictPending: s.counts.conflict_pending,
+          unmatched: s.counts.unmatched,
+          independentLocal: s.counts.independent_local,
+          retryPending: s.retryPending,
+          ...(s.activeCheckedTotal !== undefined ? { activeCheckedTotal: s.activeCheckedTotal } : {}),
+          ...(s.activeExactEdition !== undefined ? { activeExactEdition: s.activeExactEdition } : {}),
+          ...(s.activeConflictPending !== undefined ? { activeConflictPending: s.activeConflictPending } : {}),
+          ...(s.archivedOrHiddenCount !== undefined ? { archivedOrHiddenCount: s.archivedOrHiddenCount } : {}),
+        };
+      })(),
       rejectedFilesCount: filteredRejected.length,
       rejectedByReason: filteredRejectedByReason,
       durationJob: { ...this.durationJobStatus },
+      releaseRecognitionJob: this.getReleaseRecognitionStatus(),
       artworkBatchJob: { ...this.artworkBatchStatus },
       lyricsBatchJob: { ...this.lyricsBatchStatus },
       genreEnrichJob: { ...this.genreEnrichStatus },
@@ -3201,6 +3360,7 @@ export class LibraryGovernanceService {
       durationTargets,
       rootsById,
       tracksById: trackById,
+      durationsByAssetId: durations,
       rescuedCuePathByTrackId,
       multiEditionGroups,
       lrcTrackTargets,
@@ -3234,10 +3394,23 @@ export class LibraryGovernanceService {
   /** 零阻塞只读缓存快照：供播放期间的后台轮询与轻量状态读取使用，绝不触发冷重建或 SMB 同步读盘。 */
   getCachedHealthReport(): LibraryGovernanceHealthReport | null {
     if (!this.cachedSnapshot) return null;
+    const recSummary = this.store.getRecognitionSummaryCounts();
     return {
       ...this.cachedSnapshot.health,
+      suppressedTracksCount: this.store.getSuppressedTrackIds().size,
+      sourceWriteEnabled: this.isSourceWriteEnabled(),
+      recognitionSummary: {
+        exactEdition: recSummary.counts.exact_edition,
+        releaseGroup: recSummary.counts.release_group,
+        localCurated: recSummary.counts.local_curated,
+        conflictPending: recSummary.counts.conflict_pending,
+        unmatched: recSummary.counts.unmatched,
+        independentLocal: recSummary.counts.independent_local,
+        retryPending: recSummary.retryPending,
+      },
       lyricsLrcScanPendingDirs: this.lrcWarmRemainingDirs,
       durationJob: { ...this.durationJobStatus },
+      releaseRecognitionJob: this.getReleaseRecognitionStatus(),
       artworkBatchJob: { ...this.artworkBatchStatus },
       lyricsBatchJob: { ...this.lyricsBatchStatus },
       genreEnrichJob: { ...this.genreEnrichStatus },
@@ -3567,9 +3740,9 @@ export class LibraryGovernanceService {
     };
   }
 
-  undoBatch(batchId: string): { batchId: string; revertedCount: number } {
+  undoBatch(batchId: string): { batchId: string; revertedCount: number; preservedConflictCount?: number } {
     const res = this.store.undoBatch(batchId);
-    if (res.revertedCount > 0) {
+    if (res.revertedCount > 0 || (res.preservedConflictCount ?? 0) > 0) {
       this.invalidate();
       this.onGovernanceMutated?.();
     }
@@ -3746,6 +3919,7 @@ export class LibraryGovernanceService {
   private async searchItunesCollectionSummaries(
     term: string,
     limit: number,
+    allowOnlineCheck?: () => boolean,
   ): Promise<Array<{
     collectionId: number;
     collectionName: string;
@@ -3754,6 +3928,7 @@ export class LibraryGovernanceService {
     country: 'hk' | 'tw' | 'us';
   }>> {
     const fetchOneCountry = async (country: 'hk' | 'tw' | 'us') => {
+      if (allowOnlineCheck && !allowOnlineCheck()) return [];
       const url = `https://itunes.apple.com/search?media=music&entity=album&limit=${limit}&country=${country}&term=${encodeURIComponent(term)}`;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8000);
@@ -3785,6 +3960,7 @@ export class LibraryGovernanceService {
     };
 
     // Apple Music 港区/台区对华语与粤语专辑覆盖最全（country=cn 已长期返回空）
+    if (allowOnlineCheck && !allowOnlineCheck()) return [];
     const [hk, tw] = await Promise.all([fetchOneCountry('hk'), fetchOneCountry('tw')]);
     const merged: Array<{
       collectionId: number;
@@ -3799,7 +3975,7 @@ export class LibraryGovernanceService {
       seenIds.add(item.collectionId);
       merged.push(item);
     }
-    if (merged.length === 0) {
+    if (merged.length === 0 && (!allowOnlineCheck || allowOnlineCheck())) {
       const us = await fetchOneCountry('us');
       for (const item of us) {
         if (seenIds.has(item.collectionId)) continue;
@@ -3815,23 +3991,28 @@ export class LibraryGovernanceService {
     artist?: string | undefined;
     album?: string | undefined;
     skipPreviewHydration?: boolean | undefined;
+    allowOnlineCheck?: (() => boolean) | undefined;
   }): Promise<readonly LibraryGovernanceCoverCandidate[]> {
+    const allowOnline = input.allowOnlineCheck;
+    if (allowOnline && !allowOnline()) return [];
     const queryVariants = buildOnlineSearchQueries(input.query, input.artist, input.album);
     if (queryVariants.length === 0) return [];
     const rawCandidates: LibraryGovernanceCoverCandidate[] = [];
     const seenUrls = new Set<string>();
 
     for (const q of queryVariants) {
+      if (allowOnline && !allowOnline()) break;
       // 1 & 2. 并行检索 Apple Music（港/台/美区）与网易云（若已配置且 4 秒内返回），避免慢源阻塞快源
       const [itunesItems, neteaseAlbums] = await Promise.all([
-        this.searchItunesCollectionSummaries(q, 8),
-        this.netease
+        this.searchItunesCollectionSummaries(q, 8, allowOnline),
+        this.netease && (!allowOnline || allowOnline())
           ? Promise.race([
               this.netease.searchAlbums(q, { limit: 8, offset: 0 }).then(p => p.items).catch(() => []),
               new Promise<readonly AlbumSummary[]>(resolve => setTimeout(() => resolve([]), 4000)),
             ])
           : Promise.resolve<readonly AlbumSummary[]>([]),
       ]);
+      if (allowOnline && !allowOnline()) break;
 
       for (const item of itunesItems) {
         if (!item.artworkUrl100) continue;
@@ -3869,7 +4050,7 @@ export class LibraryGovernanceService {
       }
 
       // 3. Deezer 公共专辑库兜底（免密钥、1000×1000 官方封面，补全独立/内地/欧美发行）
-      if (rawCandidates.length < 4) {
+      if (rawCandidates.length < 4 && (!allowOnline || allowOnline())) {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 7000);
         try {
@@ -4326,10 +4507,11 @@ export class LibraryGovernanceService {
     input: { trackId: string; markAsMaster?: boolean | undefined },
     signal?: AbortSignal,
   ): Promise<LibraryGovernanceCueSplitReceipt> {
+    this.assertSourceWriteAllowed('整轨无损分轨');
     const preview = await this.previewCueSplit(input.trackId);
     const snap = this.getSnapshot(false);
     const track = snap.tracksById.get(input.trackId);
-    if (!track) throw new Error('未找到对应的整轨曲目记录');
+    if (!track) throw new LibraryGovernanceError('INVALID_IPC_REQUEST', '未找到对应的整轨曲目记录');
     const { sourcePath, targetDir, targetDirRelative } = this.resolveSafeTrackPaths(track);
 
     const execRes = await executeLosslessCueSplit({
@@ -4784,12 +4966,16 @@ export class LibraryGovernanceService {
       endMs?: number | undefined;
     }[];
   }): Promise<LibraryGovernanceCueSplitReceipt> {
+    this.assertSourceWriteAllowed('虚拟 CUE 无损分轨');
+    if (!input.tracks.length) {
+      throw new LibraryGovernanceError('INVALID_IPC_REQUEST', '虚拟 CUE 分轨列表不能为空，请先添加至少一首曲目切点');
+    }
     const snap = this.getSnapshot(false);
     const track = snap.tracksById.get(input.trackId);
-    if (!track) throw new Error('未找到对应的整轨曲目记录');
+    if (!track) throw new LibraryGovernanceError('INVALID_IPC_REQUEST', '未找到对应的整轨曲目记录');
     const { sourcePath, targetDir, targetDirRelative } = this.resolveSafeTrackPaths(track);
     if (!fs.existsSync(sourcePath)) {
-      throw new Error(`源整轨文件当前不可访问：${track.relative}`);
+      throw new LibraryGovernanceError('INVENTORY_UNAVAILABLE', `源整轨文件当前不可访问：${track.relative}`);
     }
 
     const actualFormat = await detectActualAudioFormat(sourcePath, track.audioFormat);
@@ -4859,11 +5045,16 @@ export class LibraryGovernanceService {
     });
     this.diskAudioCountCache.delete(targetDir);
 
-    // 3. 自动将原整轨标为录音母带
+    // 3. 自动将原整轨标为录音母带（幂等防重：已是 whole_disc_master 时不重复记批次；存在损坏残文件时不标母带）
+    const existingOverlay = this.store.getAllOverlays(new Set([input.trackId])).get(input.trackId);
     const shouldMark = input.markAsMaster !== false;
-    let markedAsMaster = false;
+    let markedAsMaster = existingOverlay?.role === 'whole_disc_master';
     let batchId: string | undefined;
-    if (shouldMark && execRes.createdFiles.length + execRes.skippedExisting.length >= plannedTracks.length) {
+    const allSplitTracksVerified =
+      plannedTracks.length > 0 &&
+      execRes.invalidExisting.length === 0 &&
+      execRes.createdFiles.length + execRes.skippedExisting.length >= plannedTracks.length;
+    if (shouldMark && !markedAsMaster && allSplitTracksVerified) {
       const receipt = this.store.applyOverlayBatch({
         action: 'virtual-cue-split-master',
         title: `虚拟 CUE 无损分轨并标为录音母带：${input.album}`,
@@ -4890,6 +5081,7 @@ export class LibraryGovernanceService {
       outputFormat: execRes.outputFormat,
       createdFiles: execRes.createdFiles,
       skippedExisting: execRes.skippedExisting,
+      ...(execRes.invalidExisting.length > 0 ? { invalidExisting: execRes.invalidExisting } : {}),
       markedAsMaster,
       ...(batchId ? { batchId } : {}),
       ...(cueFilePath ? { cueFilePath } : {}),
@@ -5384,6 +5576,7 @@ export class LibraryGovernanceService {
     trackTitles: string[];
     year?: number;
   } | null> {
+    if (this.onlineAllowedOverride && !this.onlineAllowedOverride()) return null;
     try {
       if (candidate.source === 'itunes' && candidate.id.startsWith('itunes:')) {
         const colId = candidate.id.slice('itunes:'.length).trim();
@@ -5760,7 +5953,8 @@ export class LibraryGovernanceService {
             // 第 2 优先级：联网多源五重硬门禁验真（含曲目表重合度 + 年份 + 实测像素 >=600 方图）
             const versioned = /(?:xrcd|k2hd|shm-?cd|sacd|hdcd|hqcd|remaster|deluxe|复刻|再版|初回|日版|黑胶|首版)/iu;
             const releaseSpecific = versioned.test(path.basename(item.relativePath)) || !!facts?.editions.size;
-            if (!applied && (input.localOnly || missedCache.has(cacheKey) || facts.years.size !== 1 || releaseSpecific
+            const hostOnlineBlocked = this.onlineAllowedOverride ? !this.onlineAllowedOverride() : false;
+            if (!applied && (input.localOnly || hostOnlineBlocked || missedCache.has(cacheKey) || facts.years.size !== 1 || releaseSpecific
               || !credible(item.artist ?? '') || !credible(item.album ?? ''))) {
               this.artworkBatchStatus.processedAlbums++;
               this.artworkBatchStatus.skippedLowConfidence++;
@@ -5769,18 +5963,25 @@ export class LibraryGovernanceService {
             }
             if(!applied && group!==network) {network.push(item);continue;}
             if (!applied) {
+              const allowArtworkOnline = () =>
+                !this.artworkBatchAbort && (!this.onlineAllowedOverride || this.onlineAllowedOverride());
+              if (!allowArtworkOnline()) {
+                this.artworkBatchAbort = true;
+                break;
+              }
               const queryStr = [item.artist, item.album].filter(Boolean).join(' ').trim() || path.basename(item.relativePath);
               if (this.playbackBusy()) await this.yieldToPlayback(() => this.artworkBatchAbort);
-              if (this.artworkBatchAbort) break;
+              if (!allowArtworkOnline()) { this.artworkBatchAbort = true; break; }
               const onlineCandidates = await this.searchAlbumCovers({
                 query: queryStr,
                 ...(item.artist ? { artist: item.artist } : {}),
                 ...(item.album ? { album: item.album } : {}),
                 skipPreviewHydration: true,
+                allowOnlineCheck: allowArtworkOnline,
               });
               const localInfo = dirTrackInfo.get(dirKey);
               if (this.playbackBusy()) await this.yieldToPlayback(() => this.artworkBatchAbort);
-              if (this.artworkBatchAbort) break;
+              if (!allowArtworkOnline()) { this.artworkBatchAbort = true; break; }
               let incomplete=false;
               const highConf = await this.pickVerifiedOnlineCoverCandidate({
                 incomplete:()=>{incomplete=true;},
@@ -5792,10 +5993,10 @@ export class LibraryGovernanceService {
                 strictRelease:true,
                 canonicalizeArtist,
               });
-              if (this.artworkBatchAbort) break;
+              if (!allowArtworkOnline()) { this.artworkBatchAbort = true; break; }
               if (highConf) {
                 if (this.playbackBusy()) await this.yieldToPlayback(() => this.artworkBatchAbort);
-                if (this.artworkBatchAbort) break;
+                if (!allowArtworkOnline()) { this.artworkBatchAbort = true; break; }
                 if (view && view.revision!==this.genreStamp()) {this.artworkBatchAbort=true;break;}
                 await this.applyAlbumCover({
                   rootId: item.rootId!,
@@ -6229,6 +6430,21 @@ export class LibraryGovernanceService {
     if (this.lyricsBatchStatus.state === 'running') {
       return { ...this.lyricsBatchStatus };
     }
+    if (this.onlineAllowedOverride && !this.onlineAllowedOverride()) {
+      const now = Date.now();
+      this.lyricsBatchStatus = {
+        state: 'completed',
+        totalTracks: 0,
+        processedTracks: 0,
+        writtenCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        currentTrackLabel: '未启用联网识别，保留本地歌词',
+        startedAt: now,
+        updatedAt: now,
+      };
+      return { ...this.lyricsBatchStatus };
+    }
     const snap = this.getSnapshot(false,input.scope);
     const cap = input.maxTracks && input.maxTracks > 0 ? Math.min(input.maxTracks, 100_000) : 20_000;
     const missedCache = this.loadMissedCache('lyrics_batch_missed_v1');
@@ -6284,12 +6500,29 @@ export class LibraryGovernanceService {
       };
       try {
         // 各工作线程按曲目领取任务，自动识别已领取的项目不重复派发。
+        const allowLyricsOnline = () =>
+          !this.lyricsBatchAbort && !stop.signal.aborted && (!this.onlineAllowedOverride || this.onlineAllowedOverride());
+        const batchLyricsResolver = this.onlineAllowedOverride
+          ? new MultiSourceLyricsResolver(
+              this.createGuardedFetch(allowLyricsOnline),
+              this.createGuardedNetease(allowLyricsOnline),
+            )
+          : this.lyricsResolver;
         let cursor = 0;
         const workerCount = Math.min(3, targets.length);
         const runWorker = async () => {
           while (!this.lyricsBatchAbort) {
+            if (!allowLyricsOnline()) {
+              this.lyricsBatchAbort = true;
+              stop.abort();
+              break;
+            }
             if (this.playbackBusy()) await this.yieldToPlayback(() => this.lyricsBatchAbort);
-            if (this.lyricsBatchAbort) break;
+            if (!allowLyricsOnline()) {
+              this.lyricsBatchAbort = true;
+              stop.abort();
+              break;
+            }
             const idx = cursor++;
             if (idx >= targets.length) break;
             const t = targets[idx]!;
@@ -6342,19 +6575,27 @@ export class LibraryGovernanceService {
               }
 
               if (this.playbackBusy()) await this.yieldToPlayback(() => this.lyricsBatchAbort);
-              if (this.lyricsBatchAbort) break;
-              const matched = await this.lyricsResolver.findBestSyncedLyrics({
+              if (!allowLyricsOnline()) {
+                this.lyricsBatchAbort = true;
+                stop.abort();
+                break;
+              }
+              const matched = await batchLyricsResolver.findBestSyncedLyrics({
                 signal: stop.signal, title: t.title,
                 ...(t.artist ? { artist: t.artist } : {}),
                 ...(t.album ? { album: t.album } : {}),
                 ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
               }, true);
               if (this.playbackBusy()) await this.yieldToPlayback(() => this.lyricsBatchAbort);
-              if (this.lyricsBatchAbort) break;
+              if (!allowLyricsOnline()) {
+                this.lyricsBatchAbort = true;
+                stop.abort();
+                break;
+              }
 
               if (matched?.lrcText && !this.store.getLyricsOverride(t.trackId)
                   && !(await fsp.readdir(dirFull)).some(n => n.normalize('NFC').toLowerCase() === normStem+'.lrc')) {
-                if (stop.signal.aborted || this.store.getLyricsOverride(t.trackId)) continue;
+                if (stop.signal.aborted || !allowLyricsOnline() || this.store.getLyricsOverride(t.trackId)) continue;
                 await this.applyTrackLyrics({
                   trackId: t.trackId,
                   lrcText: matched.lrcText,
@@ -7948,5 +8189,3068 @@ export class LibraryGovernanceService {
       });
     }
     return { candidates, knownArtists };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 2–4 · 整张发行识别引擎、冲突拍板台、Discogs/MB/华语多源配置与入库预检识别
+  // -------------------------------------------------------------------------
+
+  private toContractCandidate(c: ReleaseRecognitionCandidateSummary): LibraryGovernanceRecognitionCandidateItem {
+    return {
+      source: c.source,
+      evidenceTier: c.evidenceTier,
+      method: c.method,
+      externalReleaseId: c.externalReleaseId,
+      ...(c.externalGroupId ? { externalGroupId: c.externalGroupId } : {}),
+      title: c.title,
+      artist: c.artist,
+      ...(c.year !== undefined ? { year: c.year } : {}),
+      ...(c.country ? { country: c.country } : {}),
+      ...(c.media ? { media: c.media } : {}),
+      ...(c.label ? { label: c.label } : {}),
+      ...(c.catalogNumber ? { catalogNumber: c.catalogNumber } : {}),
+      ...(c.barcode ? { barcode: c.barcode } : {}),
+      ...(c.editionLabel ? { editionLabel: c.editionLabel } : {}),
+      ...(c.artworkUrl ? { artworkUrl: c.artworkUrl } : {}),
+      trackCount: c.trackCount,
+      score: c.verification.score,
+      avgDurationDeltaMs: c.verification.avgDurationDeltaMs,
+      maxDurationDeltaMs: c.verification.maxDurationDeltaMs,
+      hardConflicts: [...c.verification.hardConflicts],
+      ...(c.verification.softNotes.length > 0 ? { softConflicts: [...c.verification.softNotes] } : {}),
+      alignments: c.verification.alignments.map((a) => ({ ...a })),
+    };
+  }
+
+  private createGuardedFetch(allowOnline: () => boolean): typeof fetch {
+    const baseFetch = this.fetchImpl;
+    return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      if (!allowOnline()) {
+        throw new DOMException('Online access revoked by user setting', 'AbortError');
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+  }
+
+  private createGuardedNetease(allowOnline: () => boolean): GovernanceNeteaseAlbumSearchPort | undefined {
+    const base = this.netease;
+    if (!base) return undefined;
+    return new Proxy(base, {
+      get(target, prop, receiver) {
+        const val = Reflect.get(target, prop, receiver);
+        if (typeof val !== 'function') return val;
+        return (...args: unknown[]) => {
+          if (!allowOnline()) {
+            return Promise.reject(new DOMException('Online access revoked by user setting', 'AbortError'));
+          }
+          return (val as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+    });
+  }
+
+  private createReleaseLookupPort(trackPathResolver?: (trackId: string, relativePath: string) => string | undefined): ReleaseSourceLookupPort {
+    if (this.releaseLookupPortOverride) return this.releaseLookupPortOverride;
+    const discogsToken = this.runtimeDiscogsToken;
+    const acoustIdClientKey = this.runtimeAcoustIdKey;
+    const neteasePort = this.netease;
+    const allowOnline = () => this.isRecognitionOnlineAllowed();
+    return createExternalReleaseLookupPort({
+      ...(discogsToken ? { discogsToken } : {}),
+      ...(acoustIdClientKey ? { acoustIdClientKey } : {}),
+      fetchImpl: this.createGuardedFetch(allowOnline),
+      isOnlineAllowed: allowOnline,
+      ...(trackPathResolver ? { resolveTrackFilePath: trackPathResolver } : {}),
+      ...(neteasePort
+        ? {
+            neteaseSearchAlbums: async (query) => {
+              if (!allowOnline()) return [];
+              const page = await neteasePort.searchAlbums(query, { offset: 0, limit: 4 }).catch(() => null);
+              if (!page?.items?.length || !allowOnline()) return [];
+              const out: Array<{
+                id: string;
+                albumName: string;
+                artistName: string;
+                year?: number;
+                artworkUrl?: string;
+                tracks: Array<{ trackNumber: number; title: string; artist: string; durationMs?: number }>;
+              }> = [];
+              for (const alb of page.items.slice(0, 3)) {
+                if (!allowOnline()) break;
+                if (!neteasePort.getAlbum) continue;
+                const detail = await neteasePort.getAlbum(alb.id, { offset: 0, limit: 100 }).catch(() => null);
+                const tracks = detail?.tracks?.items ?? [];
+                if (tracks.length === 0) continue;
+                const art = detail?.artworkUrl || alb.artworkUrl;
+                out.push({
+                  id: alb.id,
+                  albumName: detail?.name || alb.name,
+                  artistName: detail?.artistName || alb.artistName || '',
+                  ...(art ? { artworkUrl: art } : {}),
+                  tracks: tracks.map((tr, idx) => ({
+                    trackNumber: idx + 1,
+                    title: tr.title,
+                    artist: tr.artists.join(' / '),
+                    ...(typeof tr.durationMs === 'number' && tr.durationMs > 0 ? { durationMs: tr.durationMs } : {}),
+                  })),
+                });
+              }
+              return out;
+            },
+          }
+        : {}),
+    });
+  }
+
+  isAutoBackfillEnabled(): boolean {
+    return this.store.getSetting('recognition_auto_backfill_enabled') !== '0';
+  }
+
+  isAutoNormalizeExactEnabled(): boolean {
+    return this.store.getSetting('recognition_auto_normalize_exact') !== '0';
+  }
+
+  private cachedActiveRecognitionDirKeys: { cacheKey: string; dirs: Set<string> } | null = null;
+
+  private getActiveRecognitionDirKeys(): ReadonlySet<string> | null {
+    if (!this.collectionDbPath || this.collectionDbPath === ':memory:' || !fs.existsSync(this.collectionDbPath)) {
+      return null;
+    }
+    const cacheKey = `${this.computeCollectionFileStamp()}|${this.store.getRecognitionCatalogRevisions()}`;
+    if (this.cachedActiveRecognitionDirKeys?.cacheKey === cacheKey) {
+      return this.cachedActiveRecognitionDirKeys.dirs;
+    }
+    if (this.cachedRecognitionCatalog && this.cachedRecognitionCatalog.rootIdFilter === '' && this.cachedRecognitionCatalog.cacheKey === cacheKey) {
+      const dirs = new Set<string>();
+      for (const k of this.cachedRecognitionCatalog.tracksByDirKey.keys()) dirs.add(k);
+      for (const u of this.cachedRecognitionCatalog.units) dirs.add(`${u.rootId}\0${u.relativeDir}`);
+      this.cachedActiveRecognitionDirKeys = { cacheKey, dirs };
+      return dirs;
+    }
+    try {
+      const db = new DatabaseSync(this.collectionDbPath, { readOnly: true });
+      try {
+        db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 500;');
+        const bindings = libraryBindings(db);
+        const rootsById = this.catalogueRoots(db, bindings);
+        const overlappedRootIds = new Set(
+          [...rootsById.values()].filter((r) => Boolean(r.overlappedByRootId)).map((r) => r.rootId),
+        );
+        const suppressedIds = this.store.getSuppressedTrackIds();
+        const mirrorIds = this.store.getExcludedMirrorTrackIds();
+        const overlays = this.store.getAllOverlays();
+        const dirs = new Set<string>();
+        const rows = db
+          .prepare(`
+            SELECT t.id, t.data AS track_data, a.root_id, a.relative
+            FROM local_catalog_tracks t
+            JOIN local_catalog_assets a ON a.id = t.asset_id
+          `)
+          .iterate() as Iterable<{ id: string; track_data: string; root_id: string; relative: string }>;
+        for (const r of rows) {
+          if (bindings.get(r.root_id) === false || overlappedRootIds.has(r.root_id)) continue;
+          if (suppressedIds.has(r.id) || mirrorIds.has(r.id)) continue;
+          const ov = overlays.get(r.id);
+          if (ov?.role === 'sacd_iso_master' || ov?.role === 'whole_disc_master') continue;
+          const trackJson = safeJson<{ segment?: unknown }>(r.track_data, {});
+          if (trackJson.segment !== null && trackJson.segment !== undefined) continue;
+          const { albumDir } = normalizeAlbumDir(r.relative);
+          dirs.add(`${r.root_id}\0${albumDir}`);
+          dirs.add(`${r.root_id}\0${getRelativeDir(r.relative)}`);
+        }
+        this.cachedActiveRecognitionDirKeys = { cacheKey, dirs };
+        return dirs;
+      } finally {
+        db.close();
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  getRecognitionConfig(): LibraryGovernanceRecognitionConfig {
+    const activeDirs = this.getActiveRecognitionDirKeys();
+    const { counts, activeCounts, retryPending } = this.store.getRecognitionSummaryCounts(activeDirs ?? undefined);
+    return {
+      discogsConfigured: this.runtimeDiscogsToken.length > 0,
+      acoustIdConfigured: this.runtimeAcoustIdKey.length > 0,
+      fpcalcAvailable: hasFpcalc(),
+      storageBackend: this.recognitionSecretBackend,
+      autoBackfillEnabled: this.isAutoBackfillEnabled(),
+      autoNormalizeExactEnabled: this.isAutoNormalizeExactEnabled(),
+      retryPendingCount: retryPending,
+      sourceHealth: {
+        ...this.lastSourceHealth,
+        discogs: this.runtimeDiscogsToken.length > 0 ? (this.lastSourceHealth.discogs === 'unconfigured' ? 'configured' : this.lastSourceHealth.discogs) : 'unconfigured',
+        acoustid: this.runtimeAcoustIdKey.length > 0 ? (this.lastSourceHealth.acoustid === 'unconfigured' ? 'configured' : this.lastSourceHealth.acoustid) : 'unconfigured',
+        netease: this.netease ? (this.lastSourceHealth.netease === 'unconfigured' ? 'configured' : this.lastSourceHealth.netease) : 'unconfigured',
+      },
+      stateCounts: activeCounts ?? counts,
+    };
+  }
+
+  setRecognitionConfig(input: {
+    discogsToken?: string | null;
+    acoustIdClientKey?: string | null;
+    storageBackend?: 'safe_storage' | 'memory_only';
+    autoBackfillEnabled?: boolean;
+    autoNormalizeExactEnabled?: boolean;
+  }): LibraryGovernanceRecognitionConfig {
+    // P0-3: 严禁写入 SQLite，并主动擦除历史遗留明文键
+    this.store.deleteSetting('recognition_discogs_token');
+    this.store.deleteSetting('recognition_acoustid_key');
+    if (input.storageBackend) {
+      this.recognitionSecretBackend = input.storageBackend;
+    }
+    if (typeof input.autoBackfillEnabled === 'boolean') {
+      this.store.setSetting('recognition_auto_backfill_enabled', input.autoBackfillEnabled ? '1' : '0');
+    }
+    if (typeof input.autoNormalizeExactEnabled === 'boolean') {
+      this.store.setSetting('recognition_auto_normalize_exact', input.autoNormalizeExactEnabled ? '1' : '0');
+    }
+    if (input.discogsToken !== undefined) {
+      this.runtimeDiscogsToken = typeof input.discogsToken === 'string' ? input.discogsToken.trim() : '';
+      this.lastSourceHealth = {
+        ...this.lastSourceHealth,
+        discogs: this.runtimeDiscogsToken.length > 0 ? 'configured' : 'unconfigured',
+      };
+    }
+    if (input.acoustIdClientKey !== undefined) {
+      this.runtimeAcoustIdKey = typeof input.acoustIdClientKey === 'string' ? input.acoustIdClientKey.trim() : '';
+      this.lastSourceHealth = {
+        ...this.lastSourceHealth,
+        acoustid: this.runtimeAcoustIdKey.length > 0 ? 'configured' : 'unconfigured',
+      };
+    }
+    return this.getRecognitionConfig();
+  }
+
+  private parseOrdinalNumber(raw: unknown): number | undefined {
+    if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0 && raw <= 999) return raw;
+    if (typeof raw === 'string') {
+      const m = /^\s*(?:cd|disc|disk|track|tr)?\s*0*([1-9]\d{0,2})(?:\s*(?:\/|of)\s*\d+)?\s*$/iu.exec(raw);
+      if (m?.[1]) {
+        const n = Number(m[1]);
+        if (Number.isSafeInteger(n) && n > 0 && n <= 999) return n;
+      }
+    }
+    return undefined;
+  }
+
+  listReleaseRecognitions(input: {
+    state?: 'all' | LibraryGovernanceReleaseRecognitionState;
+    query?: string;
+    offset?: number;
+    limit?: number;
+    includeArchived?: boolean;
+  } = {}): {
+    total: number;
+    counts: Record<LibraryGovernanceReleaseRecognitionState, number>;
+    items: readonly LibraryGovernanceReleaseRecognitionItem[];
+  } {
+    const activeDirs = input.includeArchived ? null : this.getActiveRecognitionDirKeys();
+    const page = this.store.listReleaseRecognitions({
+      ...input,
+      ...(activeDirs ? { activeUnitDirKeys: activeDirs } : {}),
+    });
+    const items: LibraryGovernanceReleaseRecognitionItem[] = page.items.map((row) => {
+      let parsedCandidates: LibraryGovernanceRecognitionCandidateItem[] = [];
+      let parsedSelected: LibraryGovernanceRecognitionCandidateItem | undefined;
+      let conflictReasons: string[] = [];
+      let localYear: number | undefined;
+      let localEditionLabel: string | undefined;
+      let mappingAudit: LibraryGovernanceReleaseRecognitionItem['mappingAudit'];
+      let borrowedBatches: LibraryGovernanceReleaseRecognitionItem['borrowedBatches'];
+      if (row.candidatesJson) {
+        try {
+          const parsed = JSON.parse(row.candidatesJson) as {
+            candidates?: LibraryGovernanceRecognitionCandidateItem[];
+            conflictReasons?: string[];
+            localYear?: number;
+            localEditionLabel?: string;
+            mappingAudit?: LibraryGovernanceReleaseRecognitionItem['mappingAudit'];
+            borrowedBatches?: LibraryGovernanceReleaseRecognitionItem['borrowedBatches'];
+          };
+          if (Array.isArray(parsed.candidates)) parsedCandidates = parsed.candidates;
+          if (Array.isArray(parsed.conflictReasons)) conflictReasons = parsed.conflictReasons;
+          if (typeof parsed.localYear === 'number') localYear = parsed.localYear;
+          if (typeof parsed.localEditionLabel === 'string' && parsed.localEditionLabel.trim()) {
+            localEditionLabel = parsed.localEditionLabel.trim();
+          }
+          if (parsed.mappingAudit && typeof parsed.mappingAudit === 'object') {
+            mappingAudit = parsed.mappingAudit;
+          }
+          if (Array.isArray(parsed.borrowedBatches) && parsed.borrowedBatches.length > 0) {
+            borrowedBatches = parsed.borrowedBatches;
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+      if (row.matchedPayloadJson) {
+        try {
+          parsedSelected = JSON.parse(row.matchedPayloadJson) as LibraryGovernanceRecognitionCandidateItem;
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        releaseUnitKey: row.releaseUnitKey,
+        rootId: row.rootId,
+        relativeDir: row.relativeDir,
+        displayTitle: row.displayTitle,
+        displayArtist: row.displayArtist,
+        ...(localYear !== undefined ? { localYear } : {}),
+        ...(localEditionLabel ? { localEditionLabel } : {}),
+        state: row.state,
+        evidenceFingerprint: row.evidenceFingerprint,
+        ...(row.primarySource ? { primarySource: row.primarySource } : {}),
+        ...(row.externalReleaseId ? { externalReleaseId: row.externalReleaseId } : {}),
+        ...(row.externalGroupId ? { externalGroupId: row.externalGroupId } : {}),
+        confidence: row.confidence,
+        confirmedByUser: row.confirmedByUser,
+        ...(row.batchId ? { batchId: row.batchId } : {}),
+        ...(row.lastQueryStatus ? { lastQueryStatus: row.lastQueryStatus as NonNullable<LibraryGovernanceReleaseRecognitionItem['lastQueryStatus']> } : {}),
+        ...(row.lastCheckedAt !== undefined ? { lastCheckedAt: row.lastCheckedAt } : {}),
+        conflictReasons,
+        ...(parsedSelected ? { selected: parsedSelected } : {}),
+        candidates: parsedCandidates,
+        ...(mappingAudit ? { mappingAudit } : {}),
+        ...(borrowedBatches ? { borrowedBatches } : {}),
+        ...(row.recordVersion !== undefined ? { recordVersion: row.recordVersion } : {}),
+        updatedAt: row.updatedAt,
+      };
+    });
+    return { total: page.total, counts: page.counts, items };
+  }
+
+  getReleaseRecognitionStatus(): LibraryGovernanceReleaseRecognitionJobStatus {
+    return { ...this.releaseRecognitionStatus };
+  }
+
+  stopReleaseRecognition(): LibraryGovernanceReleaseRecognitionJobStatus {
+    // P0-B: 立即使当前任务代次失效，任何在途查询均不得再写入治理库或覆写后续任务句柄
+    this.activeRecognitionJobId = 0;
+    this.releaseRecognitionAbort?.abort();
+    this.releaseRecognitionAbort = null;
+    if (this.releaseRecognitionStatus.state === 'running') {
+      this.releaseRecognitionStatus = {
+        ...this.releaseRecognitionStatus,
+        state: 'stopped',
+        updatedAt: Date.now(),
+      };
+    }
+    return this.getReleaseRecognitionStatus();
+  }
+
+  private computeTrackObsEvidenceSig(
+    obsFields: Readonly<Record<string, unknown>>,
+    ovFields?: Readonly<Record<string, { action?: string; value?: string }>>,
+  ): string {
+    const lower = new Map<string, unknown>();
+    for (const [k, v] of Object.entries(obsFields)) {
+      lower.set(k.toLowerCase(), v);
+    }
+    const pickVal = (...keys: string[]): string => {
+      for (const k of keys) {
+        const ov = ovFields?.[k];
+        if (ov?.action === 'set' && typeof ov.value === 'string') return ov.value.trim();
+        if (ov?.action === 'clear') return '';
+        const raw = lower.get(k.toLowerCase());
+        if (typeof raw === 'string' && raw.trim()) return raw.trim();
+        if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+        if (Array.isArray(raw) && raw.length > 0) {
+          const strs = raw.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+          if (strs.length > 0) return strs.join('|');
+        }
+      }
+      return '';
+    };
+    return JSON.stringify([
+      pickVal('trackNumber', 'track', 'tracknumber'),
+      pickVal('discNumber', 'disc', 'discnumber'),
+      pickVal('barcode', 'upc', 'ean'),
+      pickVal('catalogNumber', 'catno', 'catalog'),
+      pickVal('label', 'organization', 'publisher'),
+      pickVal('musicbrainz_albumid', 'musicBrainzAlbumId'),
+      pickVal('isrc'),
+      pickVal('albumArtist', 'albumartist', 'albumArtists'),
+    ]);
+  }
+
+  private computeCollectionFileStamp(): string {
+    if (!this.collectionDbPath || this.collectionDbPath === ':memory:') {
+      return `mem:${this.recognitionCatalogGen}`;
+    }
+    const statPart = (p: string): string => {
+      try {
+        const st = fs.statSync(p);
+        return `${st.size}:${Math.trunc(st.mtimeMs)}`;
+      } catch {
+        return 'none';
+      }
+    };
+    return `${statPart(this.collectionDbPath)}|${statPart(`${this.collectionDbPath}-wal`)}|${this.recognitionCatalogGen}`;
+  }
+
+  private escapeLikePattern(raw: string): string {
+    return raw.replace(/[\\%_]/gu, (m) => `\\${m}`);
+  }
+
+  private isRecognitionOnlineAllowed(): boolean {
+    if (this.onlineAllowedOverride) return Boolean(this.onlineAllowedOverride());
+    if (!this.collectionDbPath || this.collectionDbPath === ':memory:') return false;
+    try {
+      return fs.existsSync(path.join(path.dirname(path.resolve(this.collectionDbPath)), 'recognition-online.enabled'));
+    } catch {
+      return false;
+    }
+  }
+
+  private isKnownAutoGovernanceRuleSource(ruleSource: string | undefined): boolean {
+    if (!ruleSource) return false;
+    return (
+      ruleSource.startsWith('external-strong:') ||
+      ruleSource.startsWith('external-weak:') ||
+      ruleSource.startsWith('dual-axis:') ||
+      ruleSource === 'release-recognition' ||
+      ruleSource === 'mojibake-repair' ||
+      ruleSource === 'artist-alias' ||
+      ruleSource === 'path-sibling-infer' ||
+      ruleSource === 'edition-badge-extract' ||
+      ruleSource === 'hygiene-v7111' ||
+      ruleSource === 'online-album-align' ||
+      ruleSource === 'online-musicbrainz' ||
+      ruleSource === 'cue-coexists-with-splits' ||
+      ruleSource === 'failed-cue-coexists-with-splits' ||
+      ruleSource === 'cue-split-master' ||
+      ruleSource === 'virtual-cue-split-master' ||
+      ruleSource === 'verified-cue-and-directory-v1' ||
+      ruleSource === 'safe'
+    );
+  }
+
+  private loadRecognitionTracksLean(options: {
+    rootIdFilter?: string;
+    dirFilter?: { rootId: string; relativeDir: string };
+    scopedTrackIds?: ReadonlySet<string>;
+  } = {}): {
+    rootsById: Map<string, RawRoot>;
+    tracks: RawTrack[];
+  } {
+    const empty = { rootsById: new Map<string, RawRoot>(), tracks: [] as RawTrack[] };
+    if (!this.collectionDbPath || this.collectionDbPath === ':memory:' || !fs.existsSync(this.collectionDbPath)) {
+      return empty;
+    }
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(this.collectionDbPath, { readOnly: true });
+      db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 500;');
+      const bindings = libraryBindings(db);
+      const rootsById = this.catalogueRoots(db, bindings);
+      const overlappedRootIds = new Set(
+        [...rootsById.values()].filter((r) => Boolean(r.overlappedByRootId)).map((r) => r.rootId),
+      );
+
+      type RawCatalogRow = {
+        id: string;
+        asset_id: string;
+        track_data: string;
+        root_id: string;
+        relative: string;
+        obs_data: string | null;
+        override_data: string | null;
+      };
+      const idxList = db.prepare('PRAGMA index_list(local_catalog_assets)').all() as Array<{ name: string }>;
+      let hasRootRelativeIndex = false;
+      for (const idx of idxList) {
+        if (!idx.name) continue;
+        const cols = db
+          .prepare(`PRAGMA index_info("${idx.name.replace(/"/gu, '""')}")`)
+          .all() as Array<{ name: string }>;
+        if (cols.length >= 2 && cols[0]?.name === 'root_id' && cols[1]?.name === 'relative') {
+          hasRootRelativeIndex = true;
+          break;
+        }
+      }
+
+      let whereSql = '';
+      const params: Array<string> = [];
+      let allowedScopedDirs: Set<string> | undefined;
+      let indexedDirQueries: Array<{ rootId: string; albumDir: string }> | null = null;
+      if (options.dirFilter) {
+        const { rootId, relativeDir } = options.dirFilter;
+        if (bindings.get(rootId) === false || overlappedRootIds.has(rootId)) {
+          return { rootsById, tracks: [] };
+        }
+        if (!relativeDir) {
+          whereSql = `WHERE a.root_id = ? AND instr(replace(a.relative, '\\', '/'), '/') = 0`;
+          params.push(rootId);
+        } else if (hasRootRelativeIndex && !relativeDir.includes('\\')) {
+          indexedDirQueries = [{ rootId, albumDir: relativeDir }];
+        } else {
+          whereSql = `WHERE a.root_id = ? AND replace(a.relative, '\\', '/') LIKE ? ESCAPE '\\'`;
+          params.push(rootId, `${this.escapeLikePattern(relativeDir)}/%`);
+        }
+      } else if (options.scopedTrackIds && options.scopedTrackIds.size > 0 && options.scopedTrackIds.size <= 2000) {
+        // P2 + R6 #07 效率优化：按去重目标目录数选择索引范围查或单遍过滤，彻底消除 500 目录 OR+LIKE 拐点
+        const ids = [...options.scopedTrackIds];
+        const seedRows: Array<{ root_id: string; relative: string }> = [];
+        for (let off = 0; off < ids.length; off += 500) {
+          const chunk = ids.slice(off, off + 500);
+          const ph = chunk.map(() => '?').join(',');
+          const part = db
+            .prepare(
+              `SELECT a.root_id, a.relative
+               FROM local_catalog_tracks t
+               JOIN local_catalog_assets a ON a.id = t.asset_id
+               WHERE t.id IN (${ph})`,
+            )
+            .all(...chunk) as Array<{ root_id: string; relative: string }>;
+          for (const r of part) seedRows.push(r);
+        }
+        allowedScopedDirs = new Set<string>();
+        const uniqueDirs: Array<{ rootId: string; albumDir: string }> = [];
+        let hasBackslash = false;
+        for (const sr of seedRows) {
+          if (options.rootIdFilter && sr.root_id !== options.rootIdFilter) continue;
+          if (bindings.get(sr.root_id) === false || overlappedRootIds.has(sr.root_id)) continue;
+          if (sr.relative.includes('\\')) hasBackslash = true;
+          const { albumDir } = normalizeAlbumDir(sr.relative);
+          const dk = `${sr.root_id}\0${albumDir}`;
+          if (allowedScopedDirs.has(dk)) continue;
+          allowedScopedDirs.add(dk);
+          uniqueDirs.push({ rootId: sr.root_id, albumDir });
+        }
+        if (uniqueDirs.length === 0) {
+          return { rootsById, tracks: [] };
+        }
+        if (hasRootRelativeIndex && !hasBackslash && uniqueDirs.length <= 1000) {
+          // 命中 (root_id, relative) B-Tree 复合索引：逐目录 O(log N) 范围定位，500/501 目录均 <100ms
+          indexedDirQueries = uniqueDirs;
+        } else if (uniqueDirs.length <= 24) {
+          const clauses: string[] = [];
+          for (const u of uniqueDirs) {
+            if (!u.albumDir) {
+              clauses.push(`(a.root_id = ? AND instr(replace(a.relative, '\\', '/'), '/') = 0)`);
+              params.push(u.rootId);
+            } else {
+              clauses.push(`(a.root_id = ? AND replace(a.relative, '\\', '/') LIKE ? ESCAPE '\\')`);
+              params.push(u.rootId, `${this.escapeLikePattern(u.albumDir)}/%`);
+            }
+          }
+          whereSql = `WHERE ${clauses.join(' OR ')}`;
+        } else if (options.rootIdFilter) {
+          whereSql = 'WHERE a.root_id = ?';
+          params.push(options.rootIdFilter);
+        }
+      } else if (options.rootIdFilter) {
+        if (bindings.get(options.rootIdFilter) === false || overlappedRootIds.has(options.rootIdFilter)) {
+          return { rootsById, tracks: [] };
+        }
+        whereSql = 'WHERE a.root_id = ?';
+        params.push(options.rootIdFilter);
+      }
+
+      const rowSources: Iterable<RawCatalogRow> = indexedDirQueries
+        ? (() => {
+            const byPrefixStmt = db.prepare(`
+              SELECT t.id, t.asset_id, t.data AS track_data, a.root_id, a.relative,
+                     o.data AS obs_data, ov.data AS override_data
+              FROM local_catalog_assets a
+              JOIN local_catalog_tracks t ON t.asset_id = a.id
+              LEFT JOIN local_catalog_observations o ON o.rowid = (
+                SELECT MAX(last.rowid) FROM local_catalog_observations last WHERE last.track_id = t.id
+              )
+              LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
+              WHERE a.root_id = ? AND a.relative >= ? AND a.relative < ?
+            `);
+            const rootLevelStmt = db.prepare(`
+              SELECT t.id, t.asset_id, t.data AS track_data, a.root_id, a.relative,
+                     o.data AS obs_data, ov.data AS override_data
+              FROM local_catalog_assets a
+              JOIN local_catalog_tracks t ON t.asset_id = a.id
+              LEFT JOIN local_catalog_observations o ON o.rowid = (
+                SELECT MAX(last.rowid) FROM local_catalog_observations last WHERE last.track_id = t.id
+              )
+              LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
+              WHERE a.root_id = ? AND instr(a.relative, '/') = 0
+            `);
+            const collected: RawCatalogRow[] = [];
+            for (const q of indexedDirQueries) {
+              const part = q.albumDir
+                ? (byPrefixStmt.all(q.rootId, `${q.albumDir}/`, `${q.albumDir}0`) as RawCatalogRow[])
+                : (rootLevelStmt.all(q.rootId) as RawCatalogRow[]);
+              for (const row of part) collected.push(row);
+            }
+            return collected;
+          })()
+        : (db
+            .prepare(`
+              SELECT t.id, t.asset_id, t.data AS track_data, a.root_id, a.relative,
+                     o.data AS obs_data, ov.data AS override_data
+              FROM local_catalog_tracks t
+              JOIN local_catalog_assets a ON a.id = t.asset_id
+              LEFT JOIN local_catalog_observations o ON o.rowid = (
+                SELECT MAX(last.rowid) FROM local_catalog_observations last WHERE last.track_id = t.id
+              )
+              LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
+              ${whereSql}
+            `)
+            .iterate(...params) as Iterable<RawCatalogRow>);
+
+      const suppressedIds = this.store.getSuppressedTrackIds();
+      const mirrorIds = this.store.getExcludedMirrorTrackIds();
+      const tracks: RawTrack[] = [];
+      for (const r of rowSources) {
+        if (bindings.get(r.root_id) === false || overlappedRootIds.has(r.root_id)) continue;
+        if (suppressedIds.has(r.id) || mirrorIds.has(r.id)) continue;
+        if (options.dirFilter) {
+          const { albumDir } = normalizeAlbumDir(r.relative);
+          if (albumDir !== options.dirFilter.relativeDir) continue;
+        } else if (allowedScopedDirs) {
+          const { albumDir } = normalizeAlbumDir(r.relative);
+          if (!allowedScopedDirs.has(`${r.root_id}\0${albumDir}`)) continue;
+        }
+        const trackJson = safeJson<{ segment?: unknown }>(r.track_data, {});
+        const isCueSegment = trackJson.segment !== null && trackJson.segment !== undefined;
+        if (isCueSegment) continue;
+
+        const obsJson = safeJson<{ fields?: Record<string, unknown> }>(r.obs_data, {});
+        const ovJson = safeJson<{ fields?: Record<string, { action?: string; value?: string }> }>(r.override_data, {});
+        const fields = obsJson.fields ?? {};
+        const pick = (key: string): string | undefined => {
+          const ov = ovJson.fields?.[key];
+          if (ov?.action === 'set' && typeof ov.value === 'string') return ov.value.trim() || undefined;
+          if (ov?.action === 'clear') return undefined;
+          const v = fields[key];
+          return typeof v === 'string' ? v.trim() || undefined : undefined;
+        };
+
+        const rawArtists = Array.isArray(fields.artists)
+          ? fields.artists.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+          : [];
+        const rawArtist = rawArtists[0] ?? pick('artist') ?? pick('albumArtist');
+        const rawTitle = pick('title');
+        const rawAlbum = pick('album');
+        const rawAlbumArtist =
+          pick('albumArtist') ??
+          pick('albumartist') ??
+          (Array.isArray(fields.albumArtists) && typeof fields.albumArtists[0] === 'string' && fields.albumArtists[0].trim()
+            ? fields.albumArtists[0].trim()
+            : undefined);
+        const rawDiscNumber = this.parseOrdinalNumber(
+          ovJson.fields?.discNumber?.action === 'set'
+            ? ovJson.fields.discNumber.value
+            : fields.discNumber ?? fields.disc ?? fields.discnumber,
+        );
+        const rawTrackNumber = this.parseOrdinalNumber(
+          ovJson.fields?.trackNumber?.action === 'set'
+            ? ovJson.fields.trackNumber.value
+            : fields.trackNumber ?? fields.track ?? fields.tracknumber,
+        );
+        const yearStr =
+          pick('year') ??
+          (typeof fields.year === 'number' && Number.isFinite(fields.year) ? String(Math.round(fields.year)) : undefined);
+        const yearNum = yearStr ? Number.parseInt(yearStr.slice(0, 4), 10) : NaN;
+        const rawYear = Number.isSafeInteger(yearNum) && yearNum >= 1900 && yearNum <= 2100 ? yearNum : undefined;
+        const durRaw = fields.durationMs ?? fields.duration_ms;
+        const rawDurationMs = typeof durRaw === 'number' && Number.isFinite(durRaw) && durRaw > 0 ? Math.round(durRaw) : undefined;
+        const rawGenresList: string[] = [];
+        if (Array.isArray(fields.genres)) {
+          for (const g of fields.genres) {
+            if (typeof g === 'string' && g.trim()) rawGenresList.push(g.trim());
+          }
+        }
+        const singleGenre = pick('genre');
+        if (singleGenre && !rawGenresList.includes(singleGenre)) rawGenresList.push(singleGenre);
+
+        const root = rootsById.get(r.root_id);
+        const dirRel = getRelativeDir(r.relative);
+        const normRel = r.relative.normalize('NFC');
+        const obsEvidenceSig = this.computeTrackObsEvidenceSig(fields, ovJson.fields);
+
+        tracks.push({
+          trackId: r.id,
+          ...(r.override_data ? { hasOverride: true } : {}),
+          assetId: r.asset_id,
+          rootId: r.root_id,
+          rootPath: root?.path ?? '',
+          rootLabel: root?.label ?? r.root_id,
+          relative: r.relative,
+          portableKey: normRel,
+          dirKey: `${r.root_id}\0${dirRel}`,
+          audioFormat: inferFormat(r.relative),
+          isCueSegment: false,
+          ...(rawTitle ? { rawTitle } : {}),
+          ...(rawArtist ? { rawArtist } : {}),
+          ...(rawAlbum ? { rawAlbum } : {}),
+          ...(rawAlbumArtist ? { rawAlbumArtist } : {}),
+          ...(rawDiscNumber !== undefined ? { rawDiscNumber } : {}),
+          ...(rawTrackNumber !== undefined ? { rawTrackNumber } : {}),
+          ...(rawYear !== undefined ? { rawYear } : {}),
+          ...(rawDurationMs !== undefined ? { rawDurationMs } : {}),
+          obsEvidenceSig,
+          ...(rawGenresList.length > 0 ? { rawGenres: rawGenresList } : {}),
+        });
+      }
+
+      return { rootsById, tracks };
+    } catch {
+      return empty;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private computeLightweightUnitSignature(unit: ReleaseUnitCandidate): string {
+    const items = unit.tracks
+      .map((t) => {
+        const obsSig =
+          typeof t.rawFields.__obsEvidenceSig === 'string'
+            ? t.rawFields.__obsEvidenceSig
+            : this.computeTrackObsEvidenceSig(t.rawFields);
+        return [
+          t.trackId,
+          t.assetId,
+          t.relativePath,
+          t.durationMs ?? null,
+          t.rawFields.title || null,
+          t.rawFields.artist || null,
+          t.rawFields.album || null,
+          typeof t.rawFields.year === 'number' ? t.rawFields.year : null,
+          obsSig,
+          t.isWholeDiscMaster ? 1 : 0,
+        ];
+      })
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    return `lw2:${createHash('sha256')
+      .update(JSON.stringify({ tracks: items, masters: [...unit.linkedMasterAssetIds].sort() }))
+      .digest('hex')
+      .slice(0, 16)}`;
+  }
+
+  private parseCandidatesMeta(candidatesJson?: string): Record<string, unknown> {
+    if (!candidatesJson) return {};
+    try {
+      const parsed = JSON.parse(candidatesJson);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private extractStoredLightweightSig(candidatesJson?: string): string | undefined {
+    const parsed = this.parseCandidatesMeta(candidatesJson);
+    return typeof parsed.lightweightSig === 'string' && parsed.lightweightSig ? parsed.lightweightSig : undefined;
+  }
+
+  private extractStoredSidecarSig(candidatesJson?: string): string | undefined {
+    const parsed = this.parseCandidatesMeta(candidatesJson);
+    return typeof parsed.sidecarSig === 'string' && parsed.sidecarSig ? parsed.sidecarSig : undefined;
+  }
+
+  private extractAppliedBatchIds(existing: { batchId?: string; candidatesJson?: string }): string[] {
+    const parsed = this.parseCandidatesMeta(existing.candidatesJson);
+    const out: string[] = [];
+    const seen = new Set<string>();
+    if (Array.isArray(parsed.appliedBatchIds)) {
+      for (const id of parsed.appliedBatchIds) {
+        if (typeof id === 'string' && id.trim() && !seen.has(id)) {
+          seen.add(id);
+          out.push(id);
+        }
+      }
+    }
+    if (existing.batchId && !seen.has(existing.batchId)) {
+      seen.add(existing.batchId);
+      out.push(existing.batchId);
+    }
+    return out;
+  }
+
+  private undoAllAppliedBatches(existing: { batchId?: string; candidatesJson?: string }): {
+    revertedCount: number;
+    preservedConflictCount: number;
+  } {
+    const batchIds = this.extractAppliedBatchIds(existing);
+    let totalReverted = 0;
+    let totalPreserved = 0;
+    for (let i = batchIds.length - 1; i >= 0; i -= 1) {
+      const r = this.store.undoBatch(batchIds[i]!);
+      totalReverted += r.revertedCount;
+      totalPreserved += r.preservedConflictCount ?? 0;
+    }
+    return { revertedCount: totalReverted, preservedConflictCount: totalPreserved };
+  }
+
+  private collectUnitSidecarDirPaths(
+    rootId: string,
+    relativeDir: string,
+    dirFullPath: string | undefined,
+    dirTracks: readonly RawTrack[],
+  ): string[] {
+    const paths = new Set<string>();
+    if (dirFullPath) paths.add(dirFullPath);
+    for (const tr of dirTracks) {
+      if (tr.rootId !== rootId || !tr.rootPath) continue;
+      const normRel = tr.relative.replace(/\\/gu, '/');
+      const slash = normRel.lastIndexOf('/');
+      const actualRelDir = slash >= 0 ? normRel.slice(0, slash) : '';
+      const subFull = actualRelDir ? path.join(tr.rootPath, actualRelDir) : tr.rootPath;
+      if (subFull) paths.add(subFull);
+      if (paths.size >= 9) break;
+    }
+    if (paths.size === 0 && relativeDir) {
+      const root = this.cachedRecognitionCatalog?.rootsById.get(rootId) ?? this.lastKnownRootsById.get(rootId);
+      if (root?.path) paths.add(path.join(root.path, relativeDir));
+    }
+    return [...paths];
+  }
+
+  private buildLightweightUnitsFromSnapshot(
+    rootIdFilter?: string,
+    scopedTrackIds?: ReadonlySet<string>,
+  ): {
+    units: ReleaseUnitCandidate[];
+    trackPathById: Map<string, string>;
+    dirFullPathByKey: Map<string, string>;
+    tracksByDirKey: Map<string, RawTrack[]>;
+  } {
+    const filterKey = rootIdFilter ?? '';
+    const collectionStamp = this.computeCollectionFileStamp();
+    // 6.1: 仅绑定 collection.v1.sqlite 变更戳 + overlay/duration 修订号；单纯识别记录写入不破坏 15 万目录缓存，续批秒级启动！
+    const fullCacheKey = `${collectionStamp}|${this.store.getRecognitionCatalogRevisions()}`;
+    if (
+      this.cachedRecognitionCatalog &&
+      this.cachedRecognitionCatalog.rootIdFilter === filterKey &&
+      this.cachedRecognitionCatalog.cacheKey === fullCacheKey
+    ) {
+      return {
+        units: this.cachedRecognitionCatalog.units,
+        trackPathById: this.cachedRecognitionCatalog.trackPathById,
+        dirFullPathByKey: this.cachedRecognitionCatalog.dirFullPathByKey,
+        tracksByDirKey: this.cachedRecognitionCatalog.tracksByDirKey,
+      };
+    }
+
+    const useScopedFastPath = Boolean(scopedTrackIds && scopedTrackIds.size > 0 && scopedTrackIds.size <= 2000);
+    // 6.1 + P2: 少量变更曲目走定向目录快路径，全库走精简识别目录加载，彻底跳过全库健康桶、乱码正则、流派分类与 LRC 扫描
+    const { rootsById, tracks } = this.loadRecognitionTracksLean({
+      ...(rootIdFilter ? { rootIdFilter } : {}),
+      ...(useScopedFastPath && scopedTrackIds ? { scopedTrackIds } : {}),
+    });
+    const overlays = useScopedFastPath
+      ? this.store.getAllOverlays(new Set(tracks.map((t) => t.trackId)))
+      : this.store.getAllOverlays();
+    const durations = useScopedFastPath
+      ? this.store.getAllDurations(new Set(tracks.map((t) => t.assetId)))
+      : this.store.getAllDurations();
+    const organizerTracks: OrganizerTrackInput[] = [];
+    const trackPathById = new Map<string, string>();
+    const dirFullPathByKey = new Map<string, string>();
+    const tracksByDirKey = new Map<string, RawTrack[]>();
+    const tracksById = new Map<string, RawTrack>();
+
+    for (const tr of tracks) {
+      tracksById.set(tr.trackId, tr);
+      const ov = overlays.get(tr.trackId);
+      if (ov?.role === 'sacd_iso_master') continue;
+      const dur = durations.get(tr.assetId)?.durationMs ?? tr.rawDurationMs ?? null;
+      const { albumDir } = normalizeAlbumDir(tr.relative);
+      const dirKey = `${tr.rootId}\0${albumDir}`;
+      const listForDir = tracksByDirKey.get(dirKey);
+      if (listForDir) listForDir.push(tr);
+      else tracksByDirKey.set(dirKey, [tr]);
+
+      const fullPath = tr.rootPath ? path.join(tr.rootPath, tr.relative) : '';
+      if (fullPath) {
+        trackPathById.set(tr.trackId, fullPath);
+        if (!dirFullPathByKey.has(dirKey)) {
+          dirFullPathByKey.set(dirKey, albumDir ? path.join(tr.rootPath, albumDir) : tr.rootPath);
+        }
+      }
+      const isAutoExternalOverlay = Boolean(ov && /^(?:external-strong:|external-weak:)/iu.test(ov.ruleSource));
+      const baseTitle = (!isAutoExternalOverlay ? ov?.title : undefined) ?? tr.rawTitle ?? path.posix.basename(tr.relative, path.posix.extname(tr.relative));
+      const baseArtist = (!isAutoExternalOverlay ? ov?.artist : undefined) ?? tr.rawArtist ?? '';
+      const baseAlbum = (!isAutoExternalOverlay ? ov?.album : undefined) ?? tr.rawAlbum ?? '';
+      organizerTracks.push({
+        trackId: tr.trackId,
+        assetId: tr.assetId,
+        rootId: tr.rootId,
+        relativePath: tr.relative,
+        audioFormat: tr.audioFormat,
+        ...(tr.rawDiscNumber !== undefined ? { discNumber: tr.rawDiscNumber } : {}),
+        ...(tr.rawTrackNumber !== undefined ? { trackNumber: tr.rawTrackNumber } : {}),
+        durationMs: dur,
+        title: baseTitle,
+        artist: baseArtist,
+        album: baseAlbum,
+        ...(tr.rawAlbumArtist ? { albumArtist: tr.rawAlbumArtist } : {}),
+        year: (!isAutoExternalOverlay ? ov?.year : undefined) ?? tr.rawYear ?? null,
+        existingEditionLabel: (!isAutoExternalOverlay ? ov?.editionLabel : undefined) ?? null,
+        isWholeDiscMaster: ov?.role === 'whole_disc_master',
+        rawFields: {
+          ...(tr.rawTitle ? { title: tr.rawTitle } : {}),
+          ...(tr.rawArtist ? { artist: tr.rawArtist } : {}),
+          ...(tr.rawAlbum ? { album: tr.rawAlbum } : {}),
+          ...(tr.rawAlbumArtist ? { albumArtist: tr.rawAlbumArtist } : {}),
+          ...(tr.rawDiscNumber !== undefined ? { discNumber: tr.rawDiscNumber } : {}),
+          ...(tr.rawTrackNumber !== undefined ? { trackNumber: tr.rawTrackNumber } : {}),
+          ...(tr.rawYear !== undefined ? { year: tr.rawYear } : {}),
+          ...(tr.rawGenres?.length ? { genres: tr.rawGenres } : {}),
+          ...(tr.obsEvidenceSig ? { __obsEvidenceSig: tr.obsEvidenceSig } : {}),
+        },
+      });
+    }
+
+    // P1-3 & 6.1: 启动期零同步盘面 I/O 且只构造轻量单元骨架（跳过 15 万首古典/硬证据正则），具体证据在异步水合时按需计算
+    const units = organizeTracksIntoReleaseUnits({
+      tracks: organizerTracks,
+      lightweightSkeleton: true,
+    });
+
+    if (!useScopedFastPath) {
+      this.cachedRecognitionCatalog = {
+        cacheKey: fullCacheKey,
+        rootIdFilter: filterKey,
+        units,
+        trackPathById,
+        dirFullPathByKey,
+        tracksByDirKey,
+        tracksById,
+        rootsById,
+      };
+    }
+    return { units, trackPathById, dirFullPathByKey, tracksByDirKey };
+  }
+
+  private loadDirTracksFreshSync(rootId: string, relativeDir: string): {
+    dirTracks: RawTrack[];
+    dirFullPath: string | undefined;
+  } {
+    const dirKey = `${rootId}\0${relativeDir}`;
+    const collectionStamp = this.computeCollectionFileStamp();
+    const expectedCacheKey = `${collectionStamp}|${this.store.getRecognitionCatalogRevisions()}`;
+    const suppressedIds = this.store.getSuppressedTrackIds();
+    const mirrorIds = this.store.getExcludedMirrorTrackIds();
+    // 6.1 + P1-1: 必须同时核对 collectionStamp 与包含 bindings 的治理修订号，隐藏关系变化立即绕过旧目录缓存！
+    if (
+      this.cachedRecognitionCatalog &&
+      this.cachedRecognitionCatalog.cacheKey === expectedCacheKey &&
+      (!this.cachedRecognitionCatalog.rootIdFilter || this.cachedRecognitionCatalog.rootIdFilter === rootId)
+    ) {
+      const cached = this.cachedRecognitionCatalog.tracksByDirKey.get(dirKey);
+      if (cached) {
+        return {
+          dirTracks: cached.filter((t) => !suppressedIds.has(t.trackId) && !mirrorIds.has(t.trackId)),
+          dirFullPath: this.cachedRecognitionCatalog.dirFullPathByKey.get(dirKey),
+        };
+      }
+      return {
+        dirTracks: [],
+        dirFullPath: this.cachedRecognitionCatalog.dirFullPathByKey.get(dirKey),
+      };
+    }
+
+    // 底层 collection.v1.sqlite 或隐藏关系有变更：仅针对单一目标目录做定点只读查询，绝不重建全库 15 万快照！
+    const { rootsById, tracks } = this.loadRecognitionTracksLean({
+      dirFilter: { rootId, relativeDir },
+    });
+    const root = rootsById.get(rootId);
+    const dirFullPath = root?.path ? (relativeDir ? path.join(root.path, relativeDir) : root.path) : undefined;
+    return { dirTracks: tracks, dirFullPath };
+  }
+
+  private buildOrganizerTracksForDirSync(dirTracks: readonly RawTrack[]): {
+    organizerTracks: OrganizerTrackInput[];
+    durations: Map<string, DurationCacheRecord>;
+  } {
+    const suppressedIds = this.store.getSuppressedTrackIds();
+    const mirrorIds = this.store.getExcludedMirrorTrackIds();
+    const activeDirTracks = dirTracks.filter((t) => !suppressedIds.has(t.trackId) && !mirrorIds.has(t.trackId));
+    const trackIds = activeDirTracks.map((t) => t.trackId);
+    const assetIds = new Set(activeDirTracks.map((t) => t.assetId));
+    const obsByTrack = this.loadObservationsForTrackIds(trackIds);
+    const overlays = this.store.getAllOverlays(new Set(trackIds));
+    // P1-D: 严格按本单元资产集合限定查询范围，彻底杜绝逐张全扫 15 万行时长表！
+    const durations = this.store.getAllDurations(assetIds);
+
+    const organizerTracks: OrganizerTrackInput[] = activeDirTracks
+      .filter((tr) => overlays.get(tr.trackId)?.role !== 'sacd_iso_master')
+      .map((tr) => {
+        const ov = overlays.get(tr.trackId);
+        const isAutoExternalOverlay = Boolean(ov && /^(?:external-strong:|external-weak:)/iu.test(ov.ruleSource));
+        const obsFields = obsByTrack.get(tr.trackId) ?? {};
+        const dur = durations.get(tr.assetId)?.durationMs ?? tr.rawDurationMs ?? null;
+        const obsTrackNum =
+          tr.rawTrackNumber ?? this.parseOrdinalNumber(obsFields.trackNumber ?? obsFields.track ?? obsFields.tracknumber);
+        const obsDiscNum =
+          tr.rawDiscNumber ?? this.parseOrdinalNumber(obsFields.discNumber ?? obsFields.disc ?? obsFields.discnumber);
+        const obsAlbumArtist =
+          tr.rawAlbumArtist ??
+          (typeof obsFields.albumArtist === 'string'
+            ? obsFields.albumArtist
+            : typeof obsFields.albumartist === 'string'
+              ? obsFields.albumartist
+              : Array.isArray(obsFields.albumArtists) && typeof obsFields.albumArtists[0] === 'string'
+                ? obsFields.albumArtists[0]
+                : undefined);
+        const baseTitle = (!isAutoExternalOverlay ? ov?.title : undefined) ?? tr.rawTitle ?? path.posix.basename(tr.relative, path.posix.extname(tr.relative));
+        const baseArtist = (!isAutoExternalOverlay ? ov?.artist : undefined) ?? tr.rawArtist ?? '';
+        const baseAlbum = (!isAutoExternalOverlay ? ov?.album : undefined) ?? tr.rawAlbum ?? '';
+        const obsSig = tr.obsEvidenceSig ?? this.computeTrackObsEvidenceSig(obsFields);
+        return {
+          trackId: tr.trackId,
+          assetId: tr.assetId,
+          rootId: tr.rootId,
+          relativePath: tr.relative,
+          audioFormat: tr.audioFormat,
+          ...(obsDiscNum !== undefined ? { discNumber: obsDiscNum } : {}),
+          ...(obsTrackNum !== undefined ? { trackNumber: obsTrackNum } : {}),
+          durationMs: dur,
+          title: baseTitle,
+          artist: baseArtist,
+          album: baseAlbum,
+          ...(obsAlbumArtist ? { albumArtist: obsAlbumArtist } : {}),
+          year: (!isAutoExternalOverlay ? ov?.year : undefined) ?? tr.rawYear ?? null,
+          existingEditionLabel: (!isAutoExternalOverlay ? ov?.editionLabel : undefined) ?? null,
+          isWholeDiscMaster: ov?.role === 'whole_disc_master',
+          rawFields: {
+            ...obsFields,
+            ...(tr.rawTitle ? { title: tr.rawTitle } : {}),
+            ...(tr.rawArtist ? { artist: tr.rawArtist } : {}),
+            ...(tr.rawAlbum ? { album: tr.rawAlbum } : {}),
+            ...(tr.rawYear !== undefined ? { year: tr.rawYear } : {}),
+            ...(tr.rawGenres?.length ? { genres: tr.rawGenres } : {}),
+            __obsEvidenceSig: obsSig,
+          },
+        };
+      });
+
+    return { organizerTracks, durations };
+  }
+
+  private buildScanDirsForHydration(
+    rootId: string,
+    relativeDir: string,
+    dirFullPath: string | undefined,
+    dirTracks: readonly RawTrack[],
+    organizerTracks: readonly OrganizerTrackInput[],
+    durations: ReadonlyMap<string, DurationCacheRecord>,
+  ): Map<
+    string,
+    { fullPath: string; totalSec: number; fileSecMap: Map<string, number>; allowDirTotalFallback: boolean }
+  > {
+    const scanDirs = new Map<
+      string,
+      {
+        fullPath: string;
+        totalSec: number;
+        fileSecMap: Map<string, number>;
+        albumTags: Set<string>;
+        discNums: Set<number>;
+      }
+    >();
+    const rootDirKey = `${rootId}\0${relativeDir}`;
+    if (dirFullPath) {
+      scanDirs.set(rootDirKey, {
+        fullPath: dirFullPath,
+        totalSec: 0,
+        fileSecMap: new Map<string, number>(),
+        albumTags: new Set<string>(),
+        discNums: new Set<number>(),
+      });
+    }
+
+    const orgById = new Map(organizerTracks.map((x) => [x.trackId, x]));
+    for (const tr of dirTracks) {
+      const durMs = durations.get(tr.assetId)?.durationMs ?? tr.rawDurationMs ?? 0;
+      const durSec = durMs > 0 ? durMs / 1000 : 0;
+      const normRel = tr.relative.replace(/\\/gu, '/');
+      const slash = normRel.lastIndexOf('/');
+      const actualRelDir = slash >= 0 ? normRel.slice(0, slash) : '';
+      const subKey = `${tr.rootId}\0${actualRelDir}`;
+      const subFullPath = tr.rootPath ? (actualRelDir ? path.join(tr.rootPath, actualRelDir) : tr.rootPath) : '';
+      if (subFullPath && !scanDirs.has(subKey) && scanDirs.size < 9) {
+        scanDirs.set(subKey, {
+          fullPath: subFullPath,
+          totalSec: 0,
+          fileSecMap: new Map<string, number>(),
+          albumTags: new Set<string>(),
+          discNums: new Set<number>(),
+        });
+      }
+      const entry = scanDirs.get(subKey) ?? scanDirs.get(rootDirKey);
+      if (entry) {
+        const orgTr = orgById.get(tr.trackId);
+        if (orgTr && !orgTr.isWholeDiscMaster) {
+          const alb = orgTr.album.trim().toLowerCase();
+          if (alb && !placeholder(alb)) entry.albumTags.add(alb);
+          if (typeof orgTr.discNumber === 'number') entry.discNums.add(orgTr.discNumber);
+        }
+        if (durSec > 0) {
+          const base = path.posix.basename(normRel).trim().toLowerCase();
+          entry.fileSecMap.set(base, durSec);
+          if (!orgTr?.isWholeDiscMaster) {
+            entry.totalSec += durSec;
+          }
+        }
+      }
+    }
+
+    const out = new Map<
+      string,
+      { fullPath: string; totalSec: number; fileSecMap: Map<string, number>; allowDirTotalFallback: boolean }
+    >();
+    for (const [k, info] of scanDirs.entries()) {
+      out.set(k, {
+        fullPath: info.fullPath,
+        totalSec: info.totalSec,
+        fileSecMap: info.fileSecMap,
+        // 5.1: 当同一目录内有多个专辑标签或多个碟号时，严禁把整个目录的分轨总长直接回退给某一张 CUE
+        allowDirTotalFallback: info.albumTags.size <= 1 && info.discNums.size <= 1,
+      });
+    }
+    return out;
+  }
+
+  private rehydrateUnitSyncForDriftCheck(
+    releaseUnitKey: string,
+    rootId: string,
+    relativeDir: string,
+  ): ReleaseUnitCandidate | null {
+    const { dirTracks, dirFullPath } = this.loadDirTracksFreshSync(rootId, relativeDir);
+    if (dirTracks.length === 0) return null;
+
+    const { organizerTracks, durations } = this.buildOrganizerTracksForDirSync(dirTracks);
+    const scanDirs = this.buildScanDirsForHydration(
+      rootId,
+      relativeDir,
+      dirFullPath,
+      dirTracks,
+      organizerTracks,
+      durations,
+    );
+
+    const ripLogsByDir = new Map<string, RipLogHardEvidence[]>();
+    const cueByDir = new Map<string, CueHardEvidence[]>();
+    for (const [dKey, info] of scanDirs.entries()) {
+      const logs = readDirectoryRipLogsReadonly(info.fullPath);
+      const cues = readDirectoryCueSheetsReadonlySync(info.fullPath, {
+        ...(info.totalSec > 0 ? { totalAudioSeconds: info.totalSec } : {}),
+        ...(info.fileSecMap.size > 0 ? { totalAudioSecondsByFile: info.fileSecMap } : {}),
+        allowDirTotalFallback: info.allowDirTotalFallback,
+      });
+      if (logs.length > 0) ripLogsByDir.set(dKey, logs);
+      if (cues.length > 0) cueByDir.set(dKey, cues);
+    }
+
+    const hydrated = organizeTracksIntoReleaseUnits({
+      tracks: organizerTracks,
+      ...(ripLogsByDir.size > 0 ? { ripLogsByDir } : {}),
+      ...(cueByDir.size > 0 ? { cueByDir } : {}),
+    });
+    // P0-3: 必须严格按 releaseUnitKey 精确匹配，严禁回退到同目录其他单元 hydrated[0]
+    return hydrated.find((u) => u.releaseUnitKey === releaseUnitKey) ?? null;
+  }
+
+  private async rehydrateUnitAsyncForDriftCheck(
+    releaseUnitKey: string,
+    rootId: string,
+    relativeDir: string,
+  ): Promise<ReleaseUnitCandidate | null> {
+    const { dirTracks, dirFullPath } = this.loadDirTracksFreshSync(rootId, relativeDir);
+    if (dirTracks.length === 0) return null;
+
+    const { organizerTracks, durations } = this.buildOrganizerTracksForDirSync(dirTracks);
+    const scanDirs = this.buildScanDirsForHydration(
+      rootId,
+      relativeDir,
+      dirFullPath,
+      dirTracks,
+      organizerTracks,
+      durations,
+    );
+
+    const ripLogsByDir = new Map<string, RipLogHardEvidence[]>();
+    const cueByDir = new Map<string, CueHardEvidence[]>();
+    await Promise.all(
+      [...scanDirs.entries()].map(async ([dKey, info]) => {
+        const [logs, cues] = await Promise.all([
+          readDirectoryRipLogsReadonlyAsync(info.fullPath),
+          readDirectoryCueSheetsReadonlyAsync(info.fullPath, {
+            ...(info.totalSec > 0 ? { totalAudioSeconds: info.totalSec } : {}),
+            ...(info.fileSecMap.size > 0 ? { totalAudioSecondsByFile: info.fileSecMap } : {}),
+            allowDirTotalFallback: info.allowDirTotalFallback,
+          }),
+        ]);
+        if (logs.length > 0) ripLogsByDir.set(dKey, logs);
+        if (cues.length > 0) cueByDir.set(dKey, cues);
+      }),
+    );
+
+    const hydrated = organizeTracksIntoReleaseUnits({
+      tracks: organizerTracks,
+      ...(ripLogsByDir.size > 0 ? { ripLogsByDir } : {}),
+      ...(cueByDir.size > 0 ? { cueByDir } : {}),
+    });
+    return hydrated.find((u) => u.releaseUnitKey === releaseUnitKey) ?? null;
+  }
+
+  private loadObservationsForTrackIds(trackIds: readonly string[]): Map<string, Record<string, unknown>> {
+    const out = new Map<string, Record<string, unknown>>();
+    if (trackIds.length === 0 || !this.collectionDbPath || this.collectionDbPath === ':memory:' || !fs.existsSync(this.collectionDbPath)) {
+      return out;
+    }
+    try {
+      const db = new DatabaseSync(this.collectionDbPath, { readOnly: true });
+      try {
+        const placeholders = trackIds.map(() => '?').join(',');
+        const rows = db
+          .prepare(`SELECT track_id, data FROM local_catalog_observations WHERE track_id IN (${placeholders})`)
+          .all(...trackIds) as Array<{ track_id: string; data: string }>;
+        for (const row of rows) {
+          try {
+            const parsed = JSON.parse(row.data) as { fields?: Record<string, unknown> };
+            if (parsed?.fields && typeof parsed.fields === 'object' && !Array.isArray(parsed.fields)) {
+              out.set(row.track_id, parsed.fields);
+            }
+          } catch {
+            // ignore malformed row
+          }
+        }
+      } finally {
+        db.close();
+      }
+    } catch {
+      // non-fatal
+    }
+    return out;
+  }
+
+  private computeMemberIdsHash(trackIds: readonly string[]): string {
+    return createHash('sha256')
+      .update(JSON.stringify([...trackIds].sort()))
+      .digest('hex')
+      .slice(0, 16);
+  }
+
+  /**
+   * P1-2: 显式成员映射审计（彻底消灭 hydratedUnits[0] 盲回退）。
+   * 逐 trackId 核对初始骨架成员在水合后去向，明确区分 exact / rekeyed / merged / split / mapping_pending。
+   */
+  private resolveHydratedUnitsForSkeleton(
+    skeleton: ReleaseUnitCandidate,
+    hydratedUnits: readonly ReleaseUnitCandidate[],
+  ): {
+    kind: 'exact' | 'rekeyed' | 'merged' | 'split' | 'mapping_pending';
+    targets: ReleaseUnitCandidate[];
+    missingTrackIds: string[];
+    memberHash: string;
+  } {
+    const skeletonTrackIds = skeleton.tracks.map((t) => t.trackId);
+    const skeletonSet = new Set(skeletonTrackIds);
+    const memberHash = this.computeMemberIdsHash(skeletonTrackIds);
+    const masterAssetsAcrossHydrated = new Set(hydratedUnits.flatMap((u) => u.linkedMasterAssetIds));
+    const skeletonAssetByTrackId = new Map(skeleton.tracks.map((t) => [t.trackId, t.assetId]));
+
+    const exact = hydratedUnits.find((u) => u.releaseUnitKey === skeleton.releaseUnitKey);
+    if (exact) {
+      const exactTrackIds = new Set(exact.tracks.map((t) => t.trackId));
+      const missing = skeletonTrackIds.filter(
+        (id) => !exactTrackIds.has(id) && !masterAssetsAcrossHydrated.has(skeletonAssetByTrackId.get(id) ?? ''),
+      );
+      if (missing.length === 0) {
+        return { kind: 'exact', targets: [exact], missingTrackIds: [], memberHash };
+      }
+    }
+
+    const overlapping = hydratedUnits.filter((u) => u.tracks.some((t) => skeletonSet.has(t.trackId)));
+    const coveredCountByTrackId = new Map<string, number>();
+    for (const u of overlapping) {
+      for (const t of u.tracks) {
+        if (skeletonSet.has(t.trackId)) {
+          coveredCountByTrackId.set(t.trackId, (coveredCountByTrackId.get(t.trackId) ?? 0) + 1);
+        }
+      }
+    }
+    const missingTrackIds = skeletonTrackIds.filter(
+      (id) => !coveredCountByTrackId.has(id) && !masterAssetsAcrossHydrated.has(skeletonAssetByTrackId.get(id) ?? ''),
+    );
+    const duplicatedAcrossTargets = [...coveredCountByTrackId.values()].some((cnt) => cnt > 1);
+
+    if (overlapping.length === 0 || missingTrackIds.length > 0 || duplicatedAcrossTargets) {
+      return { kind: 'mapping_pending', targets: [], missingTrackIds, memberHash };
+    }
+
+    if (overlapping.length === 1) {
+      const target = overlapping[0]!;
+      const sameExactMembers =
+        target.tracks.length === skeleton.tracks.length && target.tracks.every((t) => skeletonSet.has(t.trackId));
+      return {
+        kind: sameExactMembers ? 'rekeyed' : 'merged',
+        targets: [target],
+        missingTrackIds: [],
+        memberHash,
+      };
+    }
+
+    const nonLooseTargets = overlapping.filter((u) => u.kind !== 'loose_singles');
+    if (nonLooseTargets.length === 0) {
+      return { kind: 'mapping_pending', targets: [], missingTrackIds: [], memberHash };
+    }
+    return {
+      kind: 'split',
+      targets: nonLooseTargets,
+      missingTrackIds: [],
+      memberHash,
+    };
+  }
+
+  private async hydrateReleaseUnitAsync(
+    skeleton: ReleaseUnitCandidate,
+    dirFullPath: string | undefined,
+    dirTracks: readonly RawTrack[],
+  ): Promise<ReleaseUnitCandidate> {
+    const { organizerTracks, durations } = this.buildOrganizerTracksForDirSync(dirTracks);
+    const scanDirs = this.buildScanDirsForHydration(
+      skeleton.rootId,
+      skeleton.relativeDir,
+      dirFullPath,
+      dirTracks,
+      organizerTracks,
+      durations,
+    );
+
+    const ripLogsByDir = new Map<string, RipLogHardEvidence[]>();
+    const cueByDir = new Map<string, CueHardEvidence[]>();
+
+    await Promise.all(
+      [...scanDirs.entries()].map(async ([dKey, info]) => {
+        const [logs, cues] = await Promise.all([
+          readDirectoryRipLogsReadonlyAsync(info.fullPath),
+          readDirectoryCueSheetsReadonlyAsync(info.fullPath, {
+            ...(info.totalSec > 0 ? { totalAudioSeconds: info.totalSec } : {}),
+            ...(info.fileSecMap.size > 0 ? { totalAudioSecondsByFile: info.fileSecMap } : {}),
+            allowDirTotalFallback: info.allowDirTotalFallback,
+          }),
+        ]);
+        if (logs.length > 0) ripLogsByDir.set(dKey, logs);
+        if (cues.length > 0) cueByDir.set(dKey, cues);
+      }),
+    );
+
+    const hydratedUnits = organizeTracksIntoReleaseUnits({
+      tracks: organizerTracks,
+      ...(ripLogsByDir.size > 0 ? { ripLogsByDir } : {}),
+      ...(cueByDir.size > 0 ? { cueByDir } : {}),
+    });
+
+    const mapped = this.resolveHydratedUnitsForSkeleton(skeleton, hydratedUnits);
+    this.lastHydrationMappingBySkeleton.set(skeleton.releaseUnitKey, mapped);
+    if (mapped.kind === 'mapping_pending' || mapped.targets.length === 0) {
+      const existingWarnings = skeleton.structuralWarnings ?? [];
+      return {
+        ...skeleton,
+        structuralWarnings: existingWarnings.includes('member_mapping_pending')
+          ? existingWarnings
+          : [...existingWarnings, 'member_mapping_pending'],
+      };
+    }
+    return mapped.targets[0]!;
+  }
+
+  startReleaseRecognition(
+    input: {
+      maxReleases?: number;
+      onlyPending?: boolean;
+      rootId?: string;
+      cursor?: string;
+      unmatchedCooldownMs?: number;
+      trackIds?: ReadonlySet<string>;
+      maxSidecarProbes?: number;
+    } = {},
+    customPort?: ReleaseSourceLookupPort,
+  ): LibraryGovernanceReleaseRecognitionJobStatus {
+    // 并发保护：已有任务在跑时绝不拿无关任务的回执冒充本次启动成功，明确返回 BUSY 错误而不破坏在途状态
+    if (this.releaseRecognitionStatus.state === 'running' && this.activeRecognitionJobId > 0) {
+      return {
+        ...this.getReleaseRecognitionStatus(),
+        state: 'error',
+        error: 'BUSY: 已有另一项发行识别任务正在运行，请等待其完成后重试',
+      };
+    }
+
+    const usesDefaultOnlinePort = !customPort && !this.releaseLookupPortOverride;
+    if (usesDefaultOnlinePort && !this.isRecognitionOnlineAllowed()) {
+      const nowOff = Date.now();
+      this.releaseRecognitionPromise = Promise.resolve();
+      this.releaseRecognitionStatus = {
+        state: 'completed',
+        onlyPending: input.onlyPending !== false,
+        ...(input.rootId ? { rootId: input.rootId } : {}),
+        totalReleases: 0,
+        totalEligibleReleases: 0,
+        remainingReleases: 0,
+        processedReleases: 0,
+        exactEditionCount: 0,
+        releaseGroupCount: 0,
+        localCuratedCount: 0,
+        conflictCount: 0,
+        unmatchedCount: 0,
+        skippedCount: 0,
+        mappingPendingCount: 0,
+        currentRelease: '未启用联网识别，保留本地资料',
+        startedAt: nowOff,
+        updatedAt: nowOff,
+      };
+      return this.getReleaseRecognitionStatus();
+    }
+
+    const { units, trackPathById, dirFullPathByKey, tracksByDirKey } = this.buildLightweightUnitsFromSnapshot(
+      input.rootId,
+      input.trackIds,
+    );
+    const onlyPending = input.onlyPending !== false;
+    const maxReleases = Math.min(10_000, Math.max(1, input.maxReleases ?? 200));
+    const cursor = input.cursor?.trim() || '';
+    const unmatchedCooldownMs = input.unmatchedCooldownMs ?? 24 * 60 * 60 * 1000;
+    const retryFailureCooldownMs = Math.min(unmatchedCooldownMs, 30 * 60 * 1000);
+    const maxSidecarProbes = Math.max(64, Math.min(10_000, input.maxSidecarProbes ?? 2048));
+    const now = Date.now();
+    const autoNormalizeExact = this.isAutoNormalizeExactEnabled();
+    // P1-3 + R5: 单目录/曲目范围扫描同样异步核验命中目录的旁文件（.cue/.log）变化，且不干扰全局轮转游标
+    const probeSidecarsAsync = onlyPending;
+    const sidecarCheckUnits: Array<{ unit: ReleaseUnitCandidate; targetKey: string; storedSidecarSig?: string }> = [];
+
+    const resolveExistingForSkeleton = (u: ReleaseUnitCandidate, currentLwSig: string) => {
+      const extractAppliedTrackIds = (meta: Record<string, unknown>): Set<string> => {
+        if (Array.isArray(meta.appliedTrackIds)) {
+          return new Set(
+            (meta.appliedTrackIds as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0),
+          );
+        }
+        return new Set();
+      };
+      const direct = this.store.getReleaseRecognition(u.releaseUnitKey);
+      if (direct) {
+        const meta = this.parseCandidatesMeta(direct.candidatesJson);
+        return {
+          existing: direct,
+          targetKey: u.releaseUnitKey,
+          storedLwSig: this.extractStoredLightweightSig(direct.candidatesJson),
+          storedSidecarSig: this.extractStoredSidecarSig(direct.candidatesJson),
+          appliedAutoNormalizeExact:
+            typeof meta.appliedAutoNormalizeExact === 'boolean' ? meta.appliedAutoNormalizeExact : undefined,
+          appliedTrackIds: extractAppliedTrackIds(meta),
+        };
+      }
+      const km = this.store.getRecognitionKeyMapping(u.releaseUnitKey);
+      if (km) {
+        const mappedRec = this.store.getReleaseRecognition(km.targetKey);
+        if (mappedRec) {
+          const meta = this.parseCandidatesMeta(mappedRec.candidatesJson);
+          return {
+            existing: mappedRec,
+            targetKey: km.targetKey,
+            storedLwSig: km.lightweightSig === currentLwSig ? km.lightweightSig : undefined,
+            storedSidecarSig: km.sidecarSig ?? this.extractStoredSidecarSig(mappedRec.candidatesJson),
+            appliedAutoNormalizeExact:
+              typeof meta.appliedAutoNormalizeExact === 'boolean' ? meta.appliedAutoNormalizeExact : undefined,
+            appliedTrackIds: extractAppliedTrackIds(meta),
+          };
+        }
+      }
+      return {
+        existing: undefined,
+        targetKey: u.releaseUnitKey,
+        storedLwSig: undefined,
+        storedSidecarSig: undefined,
+        appliedAutoNormalizeExact: undefined,
+        appliedTrackIds: new Set<string>(),
+      };
+    };
+
+    const eligibleUnits = units.filter((u) => {
+      if (u.kind === 'loose_singles') return false;
+      if (input.trackIds && !u.tracks.some((t) => input.trackIds!.has(t.trackId))) return false;
+      if (cursor && u.releaseUnitKey <= cursor) return false;
+      const currentLwSig = this.computeLightweightUnitSignature(u);
+      const { existing, targetKey, storedLwSig, storedSidecarSig, appliedAutoNormalizeExact, appliedTrackIds } =
+        resolveExistingForSkeleton(u, currentLwSig);
+      // P0-1: 无论增量还是全库核验，用户人工确认和独立本地版均神圣不可覆盖！
+      if (existing && (existing.confirmedByUser || existing.state === 'independent_local')) return false;
+      if (!onlyPending) return true;
+      if (!existing) return true;
+      // R6 #04: 分批到达/定向补查时，只要传入的授权曲目中存在尚未覆盖成员，不得因轻量签名相同而直接跳过！
+      if (
+        input.trackIds &&
+        (existing.state === 'exact_edition' || existing.state === 'release_group' || existing.state === 'local_curated') &&
+        u.tracks.some((t) => !t.isWholeDiscMaster && input.trackIds!.has(t.trackId) && !appliedTrackIds.has(t.trackId))
+      ) {
+        return true;
+      }
+      // 2B 策略新开启：此前在 2B 关闭时仅补空值落库的 exact_edition，开启 2B 后允许在增量中补做规范化
+      if (autoNormalizeExact && existing.state === 'exact_edition' && appliedAutoNormalizeExact === false) return true;
+      // 3.4: 缺轻量签名（旧版迁移记录）或轻量证据变化（含时长、条码、目录号、曲序、艺人、母带）均立即重新纳入复核
+      if (!storedLwSig || storedLwSig !== currentLwSig) return true;
+      // P1-C: 刚解除独立本地版（lastCheckedAt 被清空）时，立即在下一轮增量重查
+      if (existing.lastCheckedAt === undefined) return true;
+      // P1-C: 上游查询失败（503/限流/局部失败/鉴权）优先走 30 分钟短退避，绝不被 unmatched 24h 冷却遮蔽
+      if (
+        existing.lastQueryStatus === 'rate_limited' ||
+        existing.lastQueryStatus === 'unavailable' ||
+        existing.lastQueryStatus === 'partial_failed' ||
+        existing.lastQueryStatus === 'auth_error'
+      ) {
+        if (now - existing.lastCheckedAt >= retryFailureCooldownMs) return true;
+      } else if (existing.state === 'unmatched') {
+        if (now - existing.lastCheckedAt >= unmatchedCooldownMs) return true;
+      }
+      if (probeSidecarsAsync) {
+        sidecarCheckUnits.push({ unit: u, targetKey, ...(storedSidecarSig ? { storedSidecarSig } : {}) });
+      }
+      return false;
+    });
+
+    const filteredUnits = eligibleUnits.slice(0, maxReleases);
+    let totalEligible = eligibleUnits.length;
+
+    const myJobId = ++this.recognitionJobSeq;
+    this.activeRecognitionJobId = myJobId;
+    const ac = new AbortController();
+    this.releaseRecognitionAbort = ac;
+    const startedAt = Date.now();
+    this.releaseRecognitionStatus = {
+      state: 'running',
+      onlyPending,
+      ...(input.rootId ? { rootId: input.rootId } : {}),
+      totalReleases: filteredUnits.length,
+      totalEligibleReleases: totalEligible,
+      // P1-B: 游标与剩余量随实际处理进度推进，启动即停止绝不越过未处理的 200 张！
+      remainingReleases: totalEligible,
+      ...(cursor && totalEligible > 0 ? { nextCursor: cursor } : {}),
+      processedReleases: 0,
+      exactEditionCount: 0,
+      releaseGroupCount: 0,
+      localCuratedCount: 0,
+      conflictCount: 0,
+      unmatchedCount: 0,
+      skippedCount: 0,
+      mappingPendingCount: 0,
+      startedAt,
+      updatedAt: startedAt,
+    };
+
+    const isJobAlive = (): boolean => !ac.signal.aborted && this.activeRecognitionJobId === myJobId;
+    const lookupPort = customPort ?? this.createReleaseLookupPort((tid) => trackPathById.get(tid));
+
+    const advanceSkeletonProgress = (
+      skeletonKey: string,
+      deltas: {
+        exact?: number;
+        group?: number;
+        curated?: number;
+        conflict?: number;
+        unmatched?: number;
+        skipped?: number;
+        mappingPending?: number;
+      },
+      ts: number,
+    ) => {
+      if (!isJobAlive()) return;
+      const st = this.releaseRecognitionStatus;
+      const nextProcessed = st.processedReleases + 1;
+      const nextRemaining = Math.max(0, totalEligible - nextProcessed);
+      const nextStatus: LibraryGovernanceReleaseRecognitionJobStatus = {
+        ...st,
+        processedReleases: nextProcessed,
+        remainingReleases: nextRemaining,
+        exactEditionCount: st.exactEditionCount + (deltas.exact ?? 0),
+        releaseGroupCount: st.releaseGroupCount + (deltas.group ?? 0),
+        localCuratedCount: st.localCuratedCount + (deltas.curated ?? 0),
+        conflictCount: st.conflictCount + (deltas.conflict ?? 0),
+        unmatchedCount: st.unmatchedCount + (deltas.unmatched ?? 0),
+        skippedCount: st.skippedCount + (deltas.skipped ?? 0),
+        mappingPendingCount: (st.mappingPendingCount ?? 0) + (deltas.mappingPending ?? 0),
+        updatedAt: ts,
+      };
+      // P1-2: 分页游标严格沿固定初始骨架键单调推进，绝不用水合后可能改名的 releaseUnitKey 回写游标！
+      if (nextRemaining > 0) nextStatus.nextCursor = skeletonKey;
+      else delete nextStatus.nextCursor;
+      this.releaseRecognitionStatus = nextStatus;
+    };
+
+    let myPromise: Promise<void> | null = null;
+    myPromise = (async () => {
+      try {
+        const workUnits: ReleaseUnitCandidate[] = [...filteredUnits];
+        // P1-3: 异步有界轮转核验旁文件（.cue/.log）内容变化，移除 256 单元硬截断，并区分 NAS 短时不可读与真正变更
+        if (probeSidecarsAsync && sidecarCheckUnits.length > 0 && workUnits.length < maxReleases) {
+          const extraSidecarUnits: ReleaseUnitCandidate[] = [];
+          const totalSidecarCandidates = sidecarCheckUnits.length;
+          let probeSlice = sidecarCheckUnits;
+          let nextRotationCursor: string | null = null;
+          if (!input.trackIds && totalSidecarCandidates > maxSidecarProbes) {
+            const savedCursor = this.store.getSetting('recognition_sidecar_probe_cursor') ?? '';
+            let startIdx = savedCursor
+              ? sidecarCheckUnits.findIndex((item) => item.unit.releaseUnitKey > savedCursor)
+              : 0;
+            if (startIdx < 0) startIdx = 0;
+            probeSlice = [];
+            for (let k = 0; k < maxSidecarProbes; k += 1) {
+              probeSlice.push(sidecarCheckUnits[(startIdx + k) % totalSidecarCandidates]!);
+            }
+            const lastProbedKey = probeSlice[probeSlice.length - 1]!.unit.releaseUnitKey;
+            nextRotationCursor =
+              startIdx + maxSidecarProbes >= totalSidecarCandidates ? '' : lastProbedKey;
+          }
+
+          const CONCURRENCY = 4;
+          for (let idx = 0; idx < probeSlice.length; idx += CONCURRENCY) {
+            if (!isJobAlive()) break;
+            if (idx > 0 && idx % 16 === 0) {
+              await this.yieldToPlayback(() => !isJobAlive());
+              if (!isJobAlive()) break;
+              await new Promise<void>((r) => setImmediate(r));
+            }
+            const chunk = probeSlice.slice(idx, idx + CONCURRENCY);
+            const checked = await Promise.all(
+              chunk.map(async (entry) => {
+                const existingRec = this.store.getReleaseRecognition(entry.targetKey);
+                if (!existingRec || existingRec.confirmedByUser || existingRec.state === 'independent_local') {
+                  return null;
+                }
+                const dKey = `${entry.unit.rootId}\0${entry.unit.relativeDir}`;
+                const sDirs = this.collectUnitSidecarDirPaths(
+                  entry.unit.rootId,
+                  entry.unit.relativeDir,
+                  dirFullPathByKey.get(dKey),
+                  tracksByDirKey.get(dKey) ?? [],
+                );
+                const probed = await probeDirectorySidecarDigestAsync(sDirs);
+                // NAS 短暂不可读时保留上一次有效记录，绝不把超时误判成删除或变化
+                if (!probed.readable) return null;
+                const storedSidecarSig = entry.storedSidecarSig ?? this.extractStoredSidecarSig(existingRec.candidatesJson);
+                return storedSidecarSig !== probed.digest ? entry.unit : null;
+              }),
+            );
+            for (const changedUnit of checked) {
+              if (changedUnit) extraSidecarUnits.push(changedUnit);
+            }
+          }
+          if (nextRotationCursor !== null && isJobAlive()) {
+            this.store.setSetting('recognition_sidecar_probe_cursor', nextRotationCursor);
+          }
+          if (extraSidecarUnits.length > 0 && isJobAlive()) {
+            const merged = [...eligibleUnits, ...extraSidecarUnits].sort((a, b) =>
+              a.releaseUnitKey.localeCompare(b.releaseUnitKey),
+            );
+            totalEligible = merged.length;
+            workUnits.length = 0;
+            workUnits.push(...merged.slice(0, maxReleases));
+            this.releaseRecognitionStatus = {
+              ...this.releaseRecognitionStatus,
+              totalReleases: workUnits.length,
+              totalEligibleReleases: totalEligible,
+              remainingReleases: totalEligible,
+              updatedAt: Date.now(),
+            };
+          }
+        }
+
+        const processedTargetKeysInRun = new Set<string>();
+        const overrideTrackIds = new Set<string>();
+        for (const list of tracksByDirKey.values()) {
+          for (const tr of list) {
+            if (tr.hasOverride) overrideTrackIds.add(tr.trackId);
+          }
+        }
+
+        for (const skeleton of workUnits) {
+          if (!isJobAlive()) break;
+          await this.yieldToPlayback(() => !isJobAlive());
+          if (!isJobAlive()) break;
+
+          const dirKey = `${skeleton.rootId}\0${skeleton.relativeDir}`;
+          const dirTracks = tracksByDirKey.get(dirKey) ?? [];
+          const dirFullPath = dirFullPathByKey.get(dirKey);
+          const sidecarDirs = this.collectUnitSidecarDirPaths(
+            skeleton.rootId,
+            skeleton.relativeDir,
+            dirFullPath,
+            dirTracks,
+          );
+          const [primaryHydrated, sidecarProbe] = await Promise.all([
+            this.hydrateReleaseUnitAsync(skeleton, dirFullPath, dirTracks),
+            probeDirectorySidecarDigestAsync(sidecarDirs),
+          ]);
+          const preQuerySidecarSig = sidecarProbe.readable ? sidecarProbe.digest : 'sc0';
+          const mapping = this.lastHydrationMappingBySkeleton.get(skeleton.releaseUnitKey);
+          this.lastHydrationMappingBySkeleton.delete(skeleton.releaseUnitKey);
+          if (!isJobAlive()) break;
+
+          const preQueryLightweightSig = this.computeLightweightUnitSignature(skeleton);
+          const skeletonMemberHash = mapping?.memberHash ?? this.computeMemberIdsHash(skeleton.tracks.map((t) => t.trackId));
+
+          // P1-2: 无法唯一映射成员时标为「分组待核（mapping_pending）」，严禁盲取 hydratedUnits[0] 或自动写入！
+          if (
+            mapping?.kind === 'mapping_pending' ||
+            primaryHydrated.structuralWarnings?.includes('member_mapping_pending')
+          ) {
+            const checkedAt = Date.now();
+            const existingRec = this.store.getReleaseRecognition(skeleton.releaseUnitKey);
+            if (!existingRec || (!existingRec.confirmedByUser && existingRec.state !== 'independent_local')) {
+              this.store.runInTransaction(() => {
+                this.store.upsertReleaseRecognition({
+                  releaseUnitKey: skeleton.releaseUnitKey,
+                  rootId: skeleton.rootId,
+                  relativeDir: skeleton.relativeDir,
+                  displayTitle: skeleton.displayTitle,
+                  displayArtist: skeleton.displayArtist,
+                  state: 'conflict_pending',
+                  evidenceFingerprint: primaryHydrated.evidence.evidenceFingerprint || skeletonMemberHash,
+                  confidence: 0,
+                  candidatesJson: JSON.stringify({
+                    candidates: [],
+                    conflictReasons: [
+                      'member_mapping_pending',
+                      ...(mapping?.missingTrackIds?.length ? [`unmapped_tracks:${mapping.missingTrackIds.length}`] : []),
+                    ],
+                    localDisplayTitle: skeleton.displayTitle,
+                    localDisplayArtist: skeleton.displayArtist,
+                    lightweightSig: preQueryLightweightSig,
+                    sidecarSig: preQuerySidecarSig,
+                    mappingAudit: {
+                      kind: 'mapping_pending',
+                      sourceSkeletonKeys: [skeleton.releaseUnitKey],
+                      memberCount: skeleton.tracks.length,
+                    },
+                  }),
+                  confirmedByUser: false,
+                  lastQueryStatus: 'ok',
+                  lastCheckedAt: checkedAt,
+                  updatedAt: checkedAt,
+                });
+                this.store.upsertRecognitionKeyMapping({
+                  skeletonKey: skeleton.releaseUnitKey,
+                  targetKey: skeleton.releaseUnitKey,
+                  rootId: skeleton.rootId,
+                  relativeDir: skeleton.relativeDir,
+                  memberHash: skeletonMemberHash,
+                  lightweightSig: preQueryLightweightSig,
+                  sidecarSig: preQuerySidecarSig,
+                  mappingKind: 'mapping_pending',
+                  updatedAt: checkedAt,
+                });
+              });
+            }
+            advanceSkeletonProgress(skeleton.releaseUnitKey, { conflict: 1, mappingPending: 1 }, checkedAt);
+            continue;
+          }
+
+          const targetUnits = mapping?.targets && mapping.targets.length > 0 ? mapping.targets : [primaryHydrated];
+          let skeletonCounted = false;
+
+          for (const unit of targetUnits) {
+            if (!isJobAlive()) break;
+
+            // P1-2: 多初始骨架合并到同一最终发行单元（如 Maroon 5 18+2 → 19）时，本轮内去重并登记映射，防止重复查与复跑重复
+            if (processedTargetKeysInRun.has(unit.releaseUnitKey)) {
+              const nowTs = Date.now();
+              this.store.runInTransaction(() => {
+                this.store.upsertRecognitionKeyMapping({
+                  skeletonKey: skeleton.releaseUnitKey,
+                  targetKey: unit.releaseUnitKey,
+                  rootId: skeleton.rootId,
+                  relativeDir: skeleton.relativeDir,
+                  memberHash: skeletonMemberHash,
+                  lightweightSig: preQueryLightweightSig,
+                  sidecarSig: preQuerySidecarSig,
+                  mappingKind: mapping?.kind ?? 'merged',
+                  updatedAt: nowTs,
+                });
+                const existingTarget = this.store.getReleaseRecognition(unit.releaseUnitKey);
+                if (existingTarget) {
+                  const meta = this.parseCandidatesMeta(existingTarget.candidatesJson);
+                  const prevAudit = (meta.mappingAudit as { kind?: string; sourceSkeletonKeys?: string[]; memberCount?: number } | undefined) ?? {};
+                  const sourceKeys = [...new Set([...(prevAudit.sourceSkeletonKeys ?? []), skeleton.releaseUnitKey])];
+                  this.store.upsertReleaseRecognition({
+                    ...existingTarget,
+                    candidatesJson: JSON.stringify({
+                      ...meta,
+                      mappingAudit: {
+                        kind: 'merged',
+                        sourceSkeletonKeys: sourceKeys,
+                        memberCount: unit.tracks.length,
+                      },
+                    }),
+                  });
+                }
+              });
+              continue;
+            }
+            processedTargetKeysInRun.add(unit.releaseUnitKey);
+
+            // 跨页合并目标去重：仅增量模式下，若另一骨架在先前页已将同一目标单元以完全相同指纹核验过，直接登记映射避免重复查询
+            if (onlyPending && unit.releaseUnitKey !== skeleton.releaseUnitKey) {
+              const existingTarget = this.store.getReleaseRecognition(unit.releaseUnitKey);
+              if (existingTarget && existingTarget.evidenceFingerprint === unit.evidence.evidenceFingerprint) {
+                const existingMeta = this.parseCandidatesMeta(existingTarget.candidatesJson);
+                const existingSidecar = this.extractStoredSidecarSig(existingTarget.candidatesJson);
+                const existingApplied2B =
+                  typeof existingMeta.appliedAutoNormalizeExact === 'boolean'
+                    ? existingMeta.appliedAutoNormalizeExact
+                    : undefined;
+                const policyMatches =
+                  existingTarget.state !== 'exact_edition' ||
+                  !this.isAutoNormalizeExactEnabled() ||
+                  existingApplied2B === true;
+                if (
+                  existingTarget.lastCheckedAt !== undefined &&
+                  existingSidecar === preQuerySidecarSig &&
+                  policyMatches
+                ) {
+                  const nowTs = Date.now();
+                  this.store.runInTransaction(() => {
+                    this.store.upsertRecognitionKeyMapping({
+                      skeletonKey: skeleton.releaseUnitKey,
+                      targetKey: unit.releaseUnitKey,
+                      rootId: skeleton.rootId,
+                      relativeDir: skeleton.relativeDir,
+                      memberHash: skeletonMemberHash,
+                      lightweightSig: preQueryLightweightSig,
+                      sidecarSig: preQuerySidecarSig,
+                      mappingKind: mapping?.kind ?? 'merged',
+                      updatedAt: nowTs,
+                    });
+                  });
+                  continue;
+                }
+              }
+            }
+
+            // 运行中联网许可复核：默认外网模式下如中途撤回许可，立刻停止派发新请求并保留断点
+            if (usesDefaultOnlinePort && !this.isRecognitionOnlineAllowed()) {
+              ac.abort();
+              break;
+            }
+
+            if (this.activeRecognitionJobId === myJobId) {
+              this.releaseRecognitionStatus = {
+                ...this.releaseRecognitionStatus,
+                currentRelease: `${unit.displayArtist} · ${unit.displayTitle}`,
+                updatedAt: Date.now(),
+              };
+            }
+
+            const unitEpochBefore = this.recognitionUnitMutationEpoch.get(unit.releaseUnitKey) ?? 0;
+            const skEpochBefore = this.recognitionUnitMutationEpoch.get(skeleton.releaseUnitKey) ?? 0;
+            const preQueryFingerprint = unit.evidence.evidenceFingerprint;
+
+            // Persist read-only hard evidence snapshot
+            this.store.upsertReleaseEvidence({
+              releaseUnitKey: unit.releaseUnitKey,
+              rootId: unit.rootId,
+              relativeDir: unit.relativeDir,
+              evidenceFingerprint: preQueryFingerprint,
+              ...(unit.evidence.discIds[0]?.musicBrainzDiscId ? { tocDiscId: unit.evidence.discIds[0].musicBrainzDiscId } : {}),
+              ...(unit.evidence.discIds[0]?.cddbDiscId ? { cddbDiscId: unit.evidence.discIds[0].cddbDiscId } : {}),
+              ...(unit.evidence.barcodes[0] ? { barcode: unit.evidence.barcodes[0] } : {}),
+              ...(unit.evidence.catalogNumbers[0] ? { catalogNumber: unit.evidence.catalogNumbers[0] } : {}),
+              ...(unit.evidence.labels[0] ? { label: unit.evidence.labels[0] } : {}),
+              ...(unit.evidence.musicBrainzAlbumId ? { mbAlbumId: unit.evidence.musicBrainzAlbumId } : {}),
+              payloadJson: JSON.stringify(unit.evidence),
+              updatedAt: Date.now(),
+            });
+
+            const suppressions = this.store.getSuppressionKeySet();
+            const outcome = await recognizeReleaseUnit(unit, lookupPort, {
+              signal: ac.signal,
+              suppressions,
+              allowWeakCnFallback: true,
+              autoNormalizeExact,
+            });
+            const liveHealth = lookupPort.getSourceHealth?.();
+            if (liveHealth) this.lastSourceHealth = liveHealth;
+            if (!isJobAlive()) break;
+            // R6 #05: 联网许可在查询完成瞬间或详情返回时被撤回，立刻中止且绝不把晚到自动结果写入治理库！
+            if (usesDefaultOnlinePort && !this.isRecognitionOnlineAllowed()) {
+              ac.abort();
+              break;
+            }
+
+            // P0-B: 在途竞态保护 —— 若请求发出期间该单元被用户撤销、确认或标记为独立本地版，立即丢弃迟到响应！
+            if (
+              (this.recognitionUnitMutationEpoch.get(unit.releaseUnitKey) ?? 0) !== unitEpochBefore ||
+              (this.recognitionUnitMutationEpoch.get(skeleton.releaseUnitKey) ?? 0) !== skEpochBefore
+            ) {
+              if (!skeletonCounted) {
+                advanceSkeletonProgress(skeleton.releaseUnitKey, { skipped: 1 }, Date.now());
+                skeletonCounted = true;
+              }
+              continue;
+            }
+
+            // P0-C & P0-3 & P1-1: 在途证据/隐藏关系漂移保护（fail-closed）
+            const liveUnitAfterQuery = await this.rehydrateUnitAsyncForDriftCheck(
+              unit.releaseUnitKey,
+              unit.rootId,
+              unit.relativeDir,
+            );
+            const liveSuppressedAfterQuery = this.store.getSuppressedTrackIds();
+            const anyMemberSuppressed = unit.tracks.some((t) => liveSuppressedAfterQuery.has(t.trackId));
+            if (
+              anyMemberSuppressed ||
+              !liveUnitAfterQuery ||
+              liveUnitAfterQuery.evidence.evidenceFingerprint !== preQueryFingerprint
+            ) {
+              if (!skeletonCounted) {
+                advanceSkeletonProgress(skeleton.releaseUnitKey, { skipped: 1 }, Date.now());
+                skeletonCounted = true;
+              }
+              continue;
+            }
+
+            // P0-1 + P0-B: 二次复核实时状态与实时抑制表（防撤销/确认/独立版并发覆写）
+            const latestExisting = this.store.getReleaseRecognition(unit.releaseUnitKey);
+            const liveSuppressions = this.store.getSuppressionKeySet();
+            const selectedSuppressed = Boolean(
+              outcome.selected &&
+                liveSuppressions.has(
+                  buildSuppressionKey({
+                    scope: 'release',
+                    targetId: unit.releaseUnitKey,
+                    kind: 'recognition',
+                    valueKey: `${outcome.selected.source}:${outcome.selected.externalReleaseId}`,
+                  }),
+                ),
+            );
+            if (
+              selectedSuppressed ||
+              (latestExisting && (latestExisting.confirmedByUser || latestExisting.state === 'independent_local'))
+            ) {
+              if (!skeletonCounted) {
+                advanceSkeletonProgress(skeleton.releaseUnitKey, { skipped: 1 }, Date.now());
+                skeletonCounted = true;
+              }
+              continue;
+            }
+
+            const checkedAt = Date.now();
+            const localEditionLabel = unit.tracks.find((t) => t.existingEditionLabel)?.existingEditionLabel ?? undefined;
+            const queryStatus =
+              outcome.lookupStatus ??
+              (outcome.partialFailure ? 'partial_failed' : outcome.state === 'unmatched' ? 'not_found' : 'ok');
+
+            // P0-1 & P0-3: 重查返空或上游失败时，保留既有批次与旧候选，但绝不用新证据指纹覆盖旧指纹
+            if (
+              outcome.state === 'unmatched' &&
+              latestExisting &&
+              (latestExisting.batchId || latestExisting.state !== 'unmatched')
+            ) {
+              if (!isJobAlive()) break;
+              this.store.upsertReleaseRecognition({
+                ...latestExisting,
+                lastQueryStatus: queryStatus,
+                lastCheckedAt: checkedAt,
+                updatedAt: checkedAt,
+              });
+              if (!skeletonCounted) {
+                advanceSkeletonProgress(skeleton.releaseUnitKey, { skipped: 1 }, checkedAt);
+                skeletonCounted = true;
+              }
+              continue;
+            }
+
+            const liveAutoNormalizeExact = this.isAutoNormalizeExactEnabled();
+            const fullUnitProposals =
+              outcome.selected && liveAutoNormalizeExact !== autoNormalizeExact
+                ? buildFieldPatchesFromRecognition(unit, outcome.selected, outcome.state, liveSuppressions, {
+                    autoNormalizeExact: liveAutoNormalizeExact,
+                  })
+                : outcome.trackProposals;
+
+            const prevMetaForDedup = this.parseCandidatesMeta(latestExisting?.candidatesJson);
+            const prevApplied2B =
+              typeof prevMetaForDedup.appliedAutoNormalizeExact === 'boolean'
+                ? prevMetaForDedup.appliedAutoNormalizeExact
+                : undefined;
+            const prevAppliedTrackIds = new Set<string>(
+              Array.isArray(prevMetaForDedup.appliedTrackIds)
+                ? (prevMetaForDedup.appliedTrackIds as unknown[]).filter(
+                    (x): x is string => typeof x === 'string' && x.length > 0,
+                  )
+                : [],
+            );
+
+            let abortedForSuppressed = false;
+            this.store.runInTransaction(() => {
+              if (!isJobAlive()) return;
+              if (usesDefaultOnlinePort && !this.isRecognitionOnlineAllowed()) {
+                ac.abort();
+                return;
+              }
+              if ((this.recognitionUnitMutationEpoch.get(unit.releaseUnitKey) ?? 0) !== unitEpochBefore) return;
+              // P1-1 + R5 + R6 事务内最终复核隐藏/镜像集合及最新 2B 策略开关
+              const txSuppressed = this.store.getSuppressedTrackIds();
+              const txMirrors = this.store.getExcludedMirrorTrackIds();
+              const txAutoNormalizeExact = this.isAutoNormalizeExactEnabled();
+              const txAllProposals =
+                outcome.selected && txAutoNormalizeExact !== liveAutoNormalizeExact
+                  ? buildFieldPatchesFromRecognition(unit, outcome.selected, outcome.state, liveSuppressions, {
+                      autoNormalizeExact: txAutoNormalizeExact,
+                    })
+                  : fullUnitProposals;
+              const txScopedProposals = input.trackIds
+                ? txAllProposals.filter((p) => input.trackIds!.has(p.trackId))
+                : txAllProposals;
+              if (
+                unit.tracks.some((t) => txSuppressed.has(t.trackId) || txMirrors.has(t.trackId)) ||
+                txScopedProposals.some((p) => txSuppressed.has(p.trackId) || txMirrors.has(p.trackId))
+              ) {
+                abortedForSuppressed = true;
+                return;
+              }
+
+              const buildSafePatchesFor = (
+                sourceProposals: typeof txAllProposals,
+                overlayMap: ReadonlyMap<string, TrackGovernanceOverlayRecord>,
+              ) =>
+                sourceProposals
+                  .filter((p) => {
+                    if (txSuppressed.has(p.trackId) || txMirrors.has(p.trackId) || overrideTrackIds.has(p.trackId)) {
+                      return false;
+                    }
+                    const cur = overlayMap.get(p.trackId);
+                    if (cur?.role === 'whole_disc_master' || cur?.role === 'sacd_iso_master') return false;
+                    if (cur && /manual|user[-_]|locked|hand-edit|confirmed:|人工|手动/iu.test(cur.ruleSource)) {
+                      return false;
+                    }
+                    return true;
+                  })
+                  .map((p) => {
+                    const cur = overlayMap.get(p.trackId);
+                    const lockedFields = this.store.getManualLockedFields(p.trackId);
+                    // 未知/迁移旧来源（如 legacy.v1）采用白名单保护：严禁覆盖其已有非空字段
+                    const canOverwriteExistingOverlay = !cur || this.isKnownAutoGovernanceRuleSource(cur.ruleSource);
+                    const patch: {
+                      trackId: string;
+                      role?: LibraryGovernanceTrackRole;
+                      title?: string;
+                      artist?: string;
+                      album?: string;
+                      year?: number;
+                      editionLabel?: string;
+                      confidence: number;
+                      ruleSource: string;
+                    } = {
+                      trackId: p.trackId,
+                      ...(cur ? {} : { role: 'playable_track' as const }),
+                      confidence: outcome.confidence,
+                      ruleSource: p.source,
+                    };
+                    let changed = false;
+                    if (
+                      typeof p.fields.title === 'string' &&
+                      !lockedFields.has('title') &&
+                      p.fields.title !== cur?.title &&
+                      (!cur?.title || canOverwriteExistingOverlay)
+                    ) {
+                      patch.title = p.fields.title;
+                      changed = true;
+                    }
+                    if (
+                      typeof p.fields.artist === 'string' &&
+                      !lockedFields.has('artist') &&
+                      p.fields.artist !== cur?.artist &&
+                      (!cur?.artist || canOverwriteExistingOverlay)
+                    ) {
+                      patch.artist = p.fields.artist;
+                      changed = true;
+                    }
+                    if (
+                      typeof p.fields.album === 'string' &&
+                      !lockedFields.has('album') &&
+                      p.fields.album !== cur?.album &&
+                      (!cur?.album || canOverwriteExistingOverlay)
+                    ) {
+                      patch.album = p.fields.album;
+                      changed = true;
+                    }
+                    if (typeof p.fields.year === 'number' && !lockedFields.has('year') && cur?.year === undefined) {
+                      patch.year = p.fields.year;
+                      changed = true;
+                    }
+                    const canWriteEdition =
+                      typeof p.fields.editionLabel === 'string' &&
+                      !lockedFields.has('editionLabel') &&
+                      p.fields.editionLabel !== cur?.editionLabel &&
+                      (!cur?.editionLabel || (txAutoNormalizeExact && outcome.state === 'exact_edition' && canOverwriteExistingOverlay));
+                    if (canWriteEdition) {
+                      patch.editionLabel = p.fields.editionLabel as string;
+                      changed = true;
+                    }
+                    return changed ? patch : null;
+                  })
+                  .filter((p): p is NonNullable<typeof p> => p !== null);
+
+              const applicableState =
+                outcome.state === 'exact_edition' || outcome.state === 'release_group' || outcome.state === 'local_curated';
+              const sameCandidateIdentity =
+                Boolean(latestExisting?.batchId) &&
+                latestExisting?.primarySource === outcome.selected?.source &&
+                latestExisting?.externalReleaseId === outcome.selected?.externalReleaseId &&
+                latestExisting?.state === outcome.state;
+
+              let batchId: string | undefined = latestExisting?.batchId;
+              let appliedBatchIds = latestExisting ? this.extractAppliedBatchIds(latestExisting) : [];
+              const nextAppliedTrackIds = new Set<string>(sameCandidateIdentity ? prevAppliedTrackIds : []);
+              let nextApplied2B = txAutoNormalizeExact;
+
+              if (applicableState) {
+                if (sameCandidateIdentity && input.trackIds) {
+                  // R6 #04: 同候选定向补齐（如先 3 首再补第 4 首、先关 2B 再开并补第 4 首、或先四后一/部分重查）：
+                  // 严禁撤掉范围外已落库的同候选批次！改为对本次授权曲目增量追加批次并合并 appliedBatchIds 与 appliedTrackIds。
+                  const scopedOverlays = this.store.getAllOverlays(new Set(txScopedProposals.map((p) => p.trackId)));
+                  const additivePatches = buildSafePatchesFor(txScopedProposals, scopedOverlays);
+                  if (additivePatches.length > 0) {
+                    const receipt = this.store.applyOverlayBatch({
+                      action: 'release-recognition',
+                      title: `发行识别 · ${unit.displayTitle} (${outcome.selected?.source ?? outcome.method})`,
+                      patches: additivePatches,
+                    });
+                    batchId = receipt.batchId;
+                    appliedBatchIds = [...appliedBatchIds, receipt.batchId];
+                  }
+                  for (const p of txScopedProposals) nextAppliedTrackIds.add(p.trackId);
+                  for (const t of unit.tracks) {
+                    if (!t.isWholeDiscMaster && input.trackIds.has(t.trackId)) nextAppliedTrackIds.add(t.trackId);
+                  }
+                  // 若此前有旧成员在 2B=false 下写入，而本次仅补写了子集，保留 appliedAutoNormalizeExact=false 以允许后续整库增量补规范旧成员
+                  const allNonMastersCovered = unit.tracks
+                    .filter((t) => !t.isWholeDiscMaster)
+                    .every((t) => input.trackIds!.has(t.trackId));
+                  if (prevApplied2B === false && txAutoNormalizeExact && !allNonMastersCovered) {
+                    nextApplied2B = false;
+                  }
+                } else {
+                  // 整张识别或更换实体版次：
+                  // 若为定向范围但发生换版，必须在同一事务中覆盖（本次授权曲目 ∪ 此前已由本识别单元治理的成员），绝不把其余成员半路撤空！
+                  const targetScopeSet = input.trackIds
+                    ? new Set<string>([...input.trackIds, ...prevAppliedTrackIds])
+                    : null;
+                  const targetProposals = targetScopeSet
+                    ? txAllProposals.filter((p) => targetScopeSet.has(p.trackId))
+                    : txAllProposals;
+                  const existingOverlays = this.store.getAllOverlays(new Set(targetProposals.map((p) => p.trackId)));
+                  const candidatePatches = buildSafePatchesFor(targetProposals, existingOverlays);
+                  const alreadySatisfied =
+                    sameCandidateIdentity &&
+                    (candidatePatches.length === 0 || (prevApplied2B === txAutoNormalizeExact && onlyPending));
+
+                  if (!alreadySatisfied && candidatePatches.length > 0) {
+                    if (latestExisting && appliedBatchIds.length > 0) {
+                      this.undoAllAppliedBatches(latestExisting);
+                      batchId = undefined;
+                      appliedBatchIds = [];
+                      nextAppliedTrackIds.clear();
+                    }
+                    const freshOverlaysAfterUndo = this.store.getAllOverlays(
+                      new Set(targetProposals.map((p) => p.trackId)),
+                    );
+                    const patches = buildSafePatchesFor(targetProposals, freshOverlaysAfterUndo);
+                    if (patches.length > 0) {
+                      const receipt = this.store.applyOverlayBatch({
+                        action: 'release-recognition',
+                        title: `发行识别 · ${unit.displayTitle} (${outcome.selected?.source ?? outcome.method})`,
+                        patches,
+                      });
+                      batchId = receipt.batchId;
+                      appliedBatchIds = [receipt.batchId];
+                    }
+                  }
+                  for (const p of targetProposals) nextAppliedTrackIds.add(p.trackId);
+                  if (!targetScopeSet) {
+                    for (const t of unit.tracks) {
+                      if (!t.isWholeDiscMaster) nextAppliedTrackIds.add(t.trackId);
+                    }
+                  } else {
+                    for (const t of unit.tracks) {
+                      if (!t.isWholeDiscMaster && targetScopeSet.has(t.trackId)) nextAppliedTrackIds.add(t.trackId);
+                    }
+                  }
+                }
+              }
+
+              const prevMeta = this.parseCandidatesMeta(latestExisting?.candidatesJson);
+              const localDisplayTitle =
+                typeof prevMeta.localDisplayTitle === 'string' && prevMeta.localDisplayTitle
+                  ? prevMeta.localDisplayTitle
+                  : unit.displayTitle;
+              const localDisplayArtist =
+                typeof prevMeta.localDisplayArtist === 'string' && prevMeta.localDisplayArtist
+                  ? prevMeta.localDisplayArtist
+                  : unit.displayArtist;
+              const existingMappedSources = Array.isArray(
+                (prevMeta.mappingAudit as { sourceSkeletonKeys?: unknown } | undefined)?.sourceSkeletonKeys,
+              )
+                ? ((prevMeta.mappingAudit as { sourceSkeletonKeys: string[] }).sourceSkeletonKeys)
+                : [];
+              const mergedSourceKeys = [...new Set([...existingMappedSources, skeleton.releaseUnitKey])];
+              const effectiveMappingKind =
+                mapping?.kind ?? (unit.releaseUnitKey === skeleton.releaseUnitKey ? 'exact' : 'rekeyed');
+
+              this.store.upsertReleaseRecognition({
+                releaseUnitKey: unit.releaseUnitKey,
+                rootId: unit.rootId,
+                relativeDir: unit.relativeDir,
+                displayTitle: unit.displayTitle,
+                displayArtist: unit.displayArtist,
+                state: outcome.state,
+                evidenceFingerprint: preQueryFingerprint,
+                ...(outcome.selected?.source ? { primarySource: outcome.selected.source } : {}),
+                ...(outcome.selected?.externalReleaseId ? { externalReleaseId: outcome.selected.externalReleaseId } : {}),
+                ...(outcome.groupId ? { externalGroupId: outcome.groupId } : {}),
+                confidence: outcome.confidence,
+                ...(outcome.selected ? { matchedPayloadJson: JSON.stringify(this.toContractCandidate(outcome.selected)) } : {}),
+                candidatesJson: JSON.stringify({
+                  candidates: outcome.candidates.map((c) => this.toContractCandidate(c)),
+                  candidatesEvidenceFingerprint: preQueryFingerprint,
+                  conflictReasons: [
+                    ...outcome.conflictReasons,
+                    ...(unit.structuralWarnings ?? []),
+                  ],
+                  ...(unit.year !== undefined ? { localYear: unit.year } : {}),
+                  ...(localEditionLabel ? { localEditionLabel } : {}),
+                  localDisplayTitle,
+                  localDisplayArtist,
+                  lightweightSig: preQueryLightweightSig,
+                  sidecarSig: preQuerySidecarSig,
+                  appliedAutoNormalizeExact: nextApplied2B,
+                  ...(nextAppliedTrackIds.size > 0 ? { appliedTrackIds: [...nextAppliedTrackIds].sort() } : {}),
+                  mappingAudit: {
+                    kind: effectiveMappingKind,
+                    sourceSkeletonKeys: mergedSourceKeys,
+                    memberCount: unit.tracks.length,
+                  },
+                  ...(appliedBatchIds.length > 0 ? { appliedBatchIds } : {}),
+                }),
+                ...(batchId ? { batchId } : {}),
+                confirmedByUser: false,
+                lastQueryStatus: queryStatus,
+                lastCheckedAt: checkedAt,
+                updatedAt: checkedAt,
+              });
+
+              this.store.upsertRecognitionKeyMapping({
+                skeletonKey: skeleton.releaseUnitKey,
+                targetKey: unit.releaseUnitKey,
+                rootId: skeleton.rootId,
+                relativeDir: skeleton.relativeDir,
+                memberHash: skeletonMemberHash,
+                lightweightSig: preQueryLightweightSig,
+                sidecarSig: preQuerySidecarSig,
+                mappingKind: effectiveMappingKind,
+                updatedAt: checkedAt,
+              });
+            });
+
+            if (abortedForSuppressed) {
+              if (!skeletonCounted) {
+                advanceSkeletonProgress(skeleton.releaseUnitKey, { skipped: 1 }, checkedAt);
+                skeletonCounted = true;
+              }
+              continue;
+            }
+
+            if (!skeletonCounted) {
+              advanceSkeletonProgress(
+                skeleton.releaseUnitKey,
+                {
+                  exact: outcome.state === 'exact_edition' ? 1 : 0,
+                  group: outcome.state === 'release_group' ? 1 : 0,
+                  curated: outcome.state === 'local_curated' ? 1 : 0,
+                  conflict: outcome.state === 'conflict_pending' ? 1 : 0,
+                  unmatched: outcome.state === 'unmatched' ? 1 : 0,
+                  skipped: outcome.state === 'independent_local' ? 1 : 0,
+                },
+                checkedAt,
+              );
+              skeletonCounted = true;
+            }
+          }
+
+          // 若整个骨架被合并去重掉（已在同轮由另一骨架处理过），同样稳定推进本骨架进度与游标
+          if (!skeletonCounted && isJobAlive()) {
+            advanceSkeletonProgress(skeleton.releaseUnitKey, { skipped: 1 }, Date.now());
+          }
+        }
+
+        if (this.activeRecognitionJobId === myJobId) {
+          this.releaseRecognitionStatus = {
+            ...this.releaseRecognitionStatus,
+            state: ac.signal.aborted ? 'stopped' : 'completed',
+            updatedAt: Date.now(),
+          };
+          // 6.1: 仅失效健康快照；识别目录缓存由 collectionFileStamp + overlay/duration/bindings 修订精确守护，续批无需重扫 15 万首
+          this.cachedSnapshot = null;
+          this.onGovernanceMutated?.();
+        }
+      } catch (err) {
+        if (this.activeRecognitionJobId === myJobId) {
+          this.releaseRecognitionStatus = {
+            ...this.releaseRecognitionStatus,
+            state: ac.signal.aborted ? 'stopped' : 'error',
+            error: err instanceof Error ? err.message : String(err),
+            updatedAt: Date.now(),
+          };
+        }
+      } finally {
+        if (this.releaseRecognitionPromise === myPromise) {
+          this.releaseRecognitionPromise = null;
+        }
+        if (this.releaseRecognitionAbort === ac) {
+          this.releaseRecognitionAbort = null;
+        }
+        if (this.activeRecognitionJobId === myJobId) {
+          this.activeRecognitionJobId = 0;
+        }
+      }
+    })();
+
+    this.releaseRecognitionPromise = myPromise;
+    return this.getReleaseRecognitionStatus();
+  }
+
+  /** 供 1A 后台统一调度器等待当前发行识别微批自然结束并获取最新状态。 */
+  async waitForReleaseRecognitionJob(): Promise<LibraryGovernanceReleaseRecognitionJobStatus> {
+    if (this.releaseRecognitionPromise) {
+      await this.releaseRecognitionPromise;
+    }
+    return this.getReleaseRecognitionStatus();
+  }
+
+  getRecognitionBackfillCursor(): string {
+    return this.store.getSetting('recognition_backfill_cursor') ?? '';
+  }
+
+  setRecognitionBackfillCursor(cursor: string): void {
+    this.store.setSetting('recognition_backfill_cursor', cursor.trim());
+  }
+
+  getAutoPipelineUserPaused(): boolean {
+    return this.store.getSetting('auto_pipeline_user_paused') === '1';
+  }
+
+  setAutoPipelineUserPaused(paused: boolean): void {
+    this.store.setSetting('auto_pipeline_user_paused', paused ? '1' : '0');
+  }
+
+  resolveReleaseConflict(input: {
+    releaseUnitKey: string;
+    action: 'confirm_candidate' | 'mark_independent' | 'unmark_independent' | 'revert';
+    candidateSource?: 'musicbrainz' | 'discogs' | 'acoustid' | 'netease' | 'itunes';
+    externalReleaseId?: string;
+    confirmMode?: 'borrow_metadata' | 'confirm_edition' | 'mark_edition_only';
+    applyFields?: readonly ('title' | 'artist' | 'album' | 'year' | 'editionLabel')[];
+    onlyFillMissing?: boolean;
+    keepOpenForVerification?: boolean;
+    expectedState?: LibraryGovernanceReleaseRecognitionState;
+    expectedUpdatedAt?: number;
+    expectedVersion?: number;
+  }): {
+    releaseUnitKey: string;
+    state: LibraryGovernanceReleaseRecognitionState;
+    affectedCount: number;
+    preservedConflictCount?: number;
+    batchId?: string;
+  } {
+    const existing = this.store.getReleaseRecognition(input.releaseUnitKey);
+    if (!existing) {
+      throw new Error(`未找到发行识别记录：${input.releaseUnitKey}`);
+    }
+
+    // P1-4 + R5: 预期状态、时间戳与单调递增版本守卫（防止同毫秒陈旧/重放请求破坏最新确认与批次链）
+    if (input.expectedState && existing.state !== input.expectedState) {
+      throw new Error(`该专辑当前状态已变为「${existing.state}」，已拒绝过期操作，请刷新后重试。`);
+    }
+    if (input.expectedUpdatedAt !== undefined && existing.updatedAt !== input.expectedUpdatedAt) {
+      throw new Error('该专辑识别记录已被更新，已拒绝过期操作，请刷新后重试。');
+    }
+    if (
+      input.expectedVersion !== undefined &&
+      existing.recordVersion !== undefined &&
+      existing.recordVersion !== input.expectedVersion
+    ) {
+      throw new Error('该专辑识别记录版本已更新，已拒绝过期操作，请刷新后重试。');
+    }
+
+    const independentKey = buildSuppressionKey({
+      scope: 'release',
+      targetId: input.releaseUnitKey,
+      kind: 'recognition',
+      valueKey: 'independent_local',
+    });
+
+    const parsedMeta = this.parseCandidatesMeta(existing.candidatesJson);
+    const rebuildLocalDisplay = (): { title: string; artist: string } => {
+      const liveAfter = this.rehydrateUnitSyncForDriftCheck(
+        existing.releaseUnitKey,
+        existing.rootId,
+        existing.relativeDir,
+      );
+      if (liveAfter) {
+        return { title: liveAfter.displayTitle, artist: liveAfter.displayArtist };
+      }
+      const fallbackTitle =
+        typeof parsedMeta.localDisplayTitle === 'string' && parsedMeta.localDisplayTitle
+          ? parsedMeta.localDisplayTitle
+          : existing.displayTitle;
+      const fallbackArtist =
+        typeof parsedMeta.localDisplayArtist === 'string' && parsedMeta.localDisplayArtist
+          ? parsedMeta.localDisplayArtist
+          : existing.displayArtist;
+      return { title: fallbackTitle, artist: fallbackArtist };
+    };
+    const stripAppliedBatchIdsJson = (): string | undefined => {
+      if (!existing.candidatesJson) return undefined;
+      const next = { ...parsedMeta };
+      delete next.appliedBatchIds;
+      delete next.borrowedBatches;
+      return JSON.stringify(next);
+    };
+
+    if (input.action === 'unmark_independent') {
+      // P1-4: 仅允许从 independent_local 状态解除！迟到或重放的解除请求严禁清掉已确认批次引用！
+      if (existing.state !== 'independent_local') {
+        throw new Error('当前专辑不处于独立本地版状态，已忽略过期解除请求并完整保留现有确认批次。');
+      }
+      this.recognitionUnitMutationEpoch.set(
+        input.releaseUnitKey,
+        (this.recognitionUnitMutationEpoch.get(input.releaseUnitKey) ?? 0) + 1,
+      );
+      this.store.runInTransaction(() => {
+        this.store.removeSuppression(independentKey);
+        const restored = rebuildLocalDisplay();
+        const nextCandJson = stripAppliedBatchIdsJson();
+        // P1-C: 显式清空 lastCheckedAt 与 lastQueryStatus，保证下一轮增量立即重新纳入核验
+        this.store.upsertReleaseRecognition({
+          releaseUnitKey: existing.releaseUnitKey,
+          rootId: existing.rootId,
+          relativeDir: existing.relativeDir,
+          displayTitle: restored.title,
+          displayArtist: restored.artist,
+          state: 'unmatched',
+          evidenceFingerprint: existing.evidenceFingerprint,
+          confidence: 0,
+          ...(nextCandJson ? { candidatesJson: nextCandJson } : {}),
+          confirmedByUser: false,
+          updatedAt: Date.now(),
+        });
+      });
+      this.invalidate();
+      this.onGovernanceMutated?.();
+      return { releaseUnitKey: input.releaseUnitKey, state: 'unmatched', affectedCount: 0 };
+    }
+
+    // P0-B: 每次有效人工操作立即推进该单元变更代次，任何在途查询返回时都会被拦截丢弃
+    this.recognitionUnitMutationEpoch.set(
+      input.releaseUnitKey,
+      (this.recognitionUnitMutationEpoch.get(input.releaseUnitKey) ?? 0) + 1,
+    );
+
+    if (input.action === 'mark_independent') {
+      let revertedCount = 0;
+      let preservedConflictCount = 0;
+      this.store.runInTransaction(() => {
+        const undoRes = this.undoAllAppliedBatches(existing);
+        revertedCount = undoRes.revertedCount;
+        preservedConflictCount = undoRes.preservedConflictCount;
+        const restored = rebuildLocalDisplay();
+        const nextCandJson = stripAppliedBatchIdsJson();
+        this.store.addSuppression({
+          suppressionKey: independentKey,
+          scope: 'release',
+          targetId: input.releaseUnitKey,
+          kind: 'recognition',
+          valueKey: 'independent_local',
+          reason: 'user_marked_independent_local',
+          createdAt: Date.now(),
+        });
+        this.store.upsertReleaseRecognition({
+          releaseUnitKey: existing.releaseUnitKey,
+          rootId: existing.rootId,
+          relativeDir: existing.relativeDir,
+          displayTitle: restored.title,
+          displayArtist: restored.artist,
+          state: 'independent_local',
+          evidenceFingerprint: existing.evidenceFingerprint,
+          confidence: 0,
+          ...(nextCandJson ? { candidatesJson: nextCandJson } : {}),
+          confirmedByUser: true,
+          updatedAt: Date.now(),
+        });
+      });
+      this.invalidate();
+      this.onGovernanceMutated?.();
+      return {
+        releaseUnitKey: input.releaseUnitKey,
+        state: 'independent_local',
+        affectedCount: revertedCount,
+        ...(preservedConflictCount > 0 ? { preservedConflictCount } : {}),
+      };
+    }
+
+    if (input.action === 'revert') {
+      let affectedCount = 0;
+      let preservedConflictCount = 0;
+      this.store.runInTransaction(() => {
+        const undoRes = this.undoAllAppliedBatches(existing);
+        affectedCount = undoRes.revertedCount;
+        preservedConflictCount = undoRes.preservedConflictCount;
+        // 3.3: 撤销总是同步清理可能残留的独立本地版抑制，绝不在后续全库扫描时回跳 independent_local
+        this.store.removeSuppression(independentKey);
+        if (existing.state !== 'independent_local' && existing.primarySource && existing.externalReleaseId) {
+          this.store.addSuppression({
+            suppressionKey: buildSuppressionKey({
+              scope: 'release',
+              targetId: input.releaseUnitKey,
+              kind: 'recognition',
+              valueKey: `${existing.primarySource}:${existing.externalReleaseId}`,
+            }),
+            scope: 'release',
+            targetId: input.releaseUnitKey,
+            kind: 'recognition',
+            valueKey: `${existing.primarySource}:${existing.externalReleaseId}`,
+            reason: 'user_reverted_recognition',
+            createdAt: Date.now(),
+          });
+        }
+        // 3.3: 撤销后立即按当前真实本地有效资料重建卡片标题与艺人，彻底消除旧候选显示残留
+        const restored = rebuildLocalDisplay();
+        const nextCandJson = stripAppliedBatchIdsJson();
+        this.store.upsertReleaseRecognition({
+          releaseUnitKey: existing.releaseUnitKey,
+          rootId: existing.rootId,
+          relativeDir: existing.relativeDir,
+          displayTitle: restored.title,
+          displayArtist: restored.artist,
+          state: 'unmatched',
+          evidenceFingerprint: existing.evidenceFingerprint,
+          confidence: 0,
+          ...(nextCandJson ? { candidatesJson: nextCandJson } : {}),
+          confirmedByUser: false,
+          updatedAt: Date.now(),
+        });
+      });
+      this.invalidate();
+      this.onGovernanceMutated?.();
+      return {
+        releaseUnitKey: input.releaseUnitKey,
+        state: 'unmatched',
+        affectedCount,
+        ...(preservedConflictCount > 0 ? { preservedConflictCount } : {}),
+      };
+    }
+
+    // confirm_candidate
+    // 3.3: 已锁定为独立本地版时禁止直接确认候选，须先显式解除独立本地版，避免抑制表与状态脱节
+    if (existing.state === 'independent_local') {
+      throw new Error('该专辑已锁定为独立本地版，请先点击「解除独立本地版」后再确认候选。');
+    }
+
+    const candidates: LibraryGovernanceRecognitionCandidateItem[] = Array.isArray(parsedMeta.candidates)
+      ? (parsedMeta.candidates as LibraryGovernanceRecognitionCandidateItem[])
+      : [];
+
+    // R5 严格人工意图护栏：confirm_candidate 必须明确给出 candidateSource、externalReleaseId 与 confirmMode，杜绝隐式默认扩大
+    if (!input.candidateSource || !input.externalReleaseId) {
+      throw new Error('确认候选必须明确指定目标候选来源（candidateSource）与发行编号（externalReleaseId）。');
+    }
+    if (
+      input.confirmMode !== 'borrow_metadata' &&
+      input.confirmMode !== 'confirm_edition' &&
+      input.confirmMode !== 'mark_edition_only'
+    ) {
+      throw new Error('确认候选必须明确指定确认模式（confirmMode），不允许省略或隐式扩大写入范围。');
+    }
+
+    const chosen = candidates.find(
+      (c) => c.source === input.candidateSource && c.externalReleaseId === input.externalReleaseId,
+    );
+    if (!chosen) {
+      throw new Error('未找到指定的候选发行版本，请刷新后重试。');
+    }
+
+    // P0-2: 存在硬冲突（曲目/时长/条码/目录号硬矛盾）的候选严禁直接通过确认接口写入
+    if (chosen.hardConflicts.length > 0) {
+      throw new Error(`该候选存在硬冲突（${chosen.hardConflicts.join(', ')}），请先核实本地音轨与证据后再处理，不允许直接确认。`);
+    }
+
+    const isWeak = chosen.evidenceTier === 'weak';
+    // P2: 弱来源严禁传入「仅标记实体版次」，必须立即拒绝且 0 写入（绝不降级成 borrow_metadata 改曲目）！
+    if (input.confirmMode === 'mark_edition_only' && isWeak) {
+      throw new Error('弱证据来源不能标记为已核实实体版次，未修改任何曲目资料。');
+    }
+
+    // P0-1 + P2: 无论新旧调用方，除专用 mark_edition_only 外，缺少明确非空 applyFields 一律拒绝（严禁默认全选覆盖）！
+    if (input.applyFields !== undefined && input.applyFields.length === 0) {
+      throw new Error('未选择任何允许写入的字段，已阻止覆盖。如需仅记录实体版次请使用专用标记操作。');
+    }
+    if (input.confirmMode !== 'mark_edition_only' && (!input.applyFields || input.applyFields.length === 0)) {
+      throw new Error('必须明确列出允许写入的非空字段列表；如需仅记录实体版次不改曲目，请使用「仅标记版次」。');
+    }
+
+    // P0-C & P0-3 & P1-1: 确认前实时重算本单元当前证据指纹与有效成员；任一成员已隐藏/移走或证据已变化一律 fail-closed 拒绝！
+    const freshUnit = this.rehydrateUnitSyncForDriftCheck(
+      existing.releaseUnitKey,
+      existing.rootId,
+      existing.relativeDir,
+    );
+    if (!freshUnit) {
+      throw new Error('原识别单元已不存在或目录曲目已移动/归档，当前候选已失效，请重新扫描并识别。');
+    }
+    const liveSuppressed = this.store.getSuppressedTrackIds();
+    const liveMirrors = this.store.getExcludedMirrorTrackIds();
+    const freshTrackById = new Map(freshUnit.tracks.map((t) => [t.trackId, t]));
+    if (
+      freshUnit.tracks.some((t) => liveSuppressed.has(t.trackId) || liveMirrors.has(t.trackId)) ||
+      chosen.alignments.some(
+        (a) => liveSuppressed.has(a.localTrackId) || liveMirrors.has(a.localTrackId) || !freshTrackById.has(a.localTrackId),
+      )
+    ) {
+      throw new Error('原候选包含已隐藏或已变更的曲目成员，当前候选已失效，请重新识别核对后再确认。');
+    }
+
+    const expectedCandidateFp =
+      typeof parsedMeta.candidatesEvidenceFingerprint === 'string' && parsedMeta.candidatesEvidenceFingerprint
+        ? parsedMeta.candidatesEvidenceFingerprint
+        : existing.evidenceFingerprint;
+    if (
+      (existing.evidenceFingerprint && freshUnit.evidence.evidenceFingerprint !== existing.evidenceFingerprint) ||
+      (expectedCandidateFp && freshUnit.evidence.evidenceFingerprint !== expectedCandidateFp)
+    ) {
+      throw new Error('本地曲目资料、时长或 CUE 证据已发生变化，当前候选已过期，请重新识别核对后再确认。');
+    }
+
+    const confirmMode = input.confirmMode ?? (isWeak ? 'borrow_metadata' : 'confirm_edition');
+    const isMarkEditionOnly = confirmMode === 'mark_edition_only';
+    const isBorrowOnly = confirmMode === 'borrow_metadata' || isWeak;
+    const onlyFillMissing = input.onlyFillMissing ?? (isWeak || isBorrowOnly);
+    const forbidEdition = isWeak || isBorrowOnly;
+    const allowedFields = isMarkEditionOnly
+      ? new Set<string>()
+      : new Set(
+          (input.applyFields ?? []).filter((f) => !(forbidEdition && f === 'editionLabel')),
+        );
+    const explicitEditionRequested = Boolean(!forbidEdition && input.applyFields?.includes('editionLabel'));
+
+    let batchId: string | undefined = existing.batchId;
+    let affectedCount = 0;
+    let nextState: LibraryGovernanceReleaseRecognitionState = isWeak
+      ? 'local_curated'
+      : isBorrowOnly
+        ? 'release_group'
+        : 'exact_edition';
+
+    this.store.runInTransaction(() => {
+      // P1-1 事务内最终复核隐藏集合
+      const txSuppressed = this.store.getSuppressedTrackIds();
+      if (chosen.alignments.some((a) => txSuppressed.has(a.localTrackId))) {
+        throw new Error('目标曲目在提交前已被隐藏或归档，已阻止写入，请重新识别。');
+      }
+
+      // 3.3: 防御性清理独立本地版抑制，确保确认后与抑制表完全同步
+      this.store.removeSuppression(independentKey);
+
+      const existingOverlays = this.store.getAllOverlays(new Set(chosen.alignments.map((a) => a.localTrackId)));
+      const patches = isMarkEditionOnly
+        ? []
+        : chosen.alignments
+            .map((a) => {
+              const cur = existingOverlays.get(a.localTrackId);
+              const rawTr = freshTrackById.get(a.localTrackId);
+              const curTitle = cur?.title ?? (typeof rawTr?.rawFields.title === 'string' ? rawTr.rawFields.title : rawTr?.title ?? '');
+              const curArtist = cur?.artist ?? (typeof rawTr?.rawFields.artist === 'string' ? rawTr.rawFields.artist : rawTr?.artist ?? '');
+              const curAlbum = cur?.album ?? (typeof rawTr?.rawFields.album === 'string' ? rawTr.rawFields.album : rawTr?.album ?? '');
+              const curYear =
+                cur?.year ??
+                (typeof rawTr?.rawFields.year === 'number' ? rawTr.rawFields.year : rawTr?.year ?? undefined);
+              const curEdition = cur?.editionLabel ?? rawTr?.existingEditionLabel ?? '';
+
+              const extTitle = a.externalTitle && !placeholder(a.externalTitle) ? a.externalTitle : '';
+              const rawExtArtist = a.externalArtist || chosen.artist;
+              const extArtist = rawExtArtist && !placeholder(rawExtArtist) ? rawExtArtist : '';
+              const extAlbum = chosen.title && !placeholder(chosen.title) ? chosen.title : '';
+
+              const wantTitle =
+                allowedFields.has('title') &&
+                Boolean(extTitle) &&
+                (!onlyFillMissing || placeholder(curTitle)) &&
+                extTitle !== curTitle;
+              const wantArtist =
+                allowedFields.has('artist') &&
+                Boolean(extArtist) &&
+                (!onlyFillMissing || placeholder(curArtist)) &&
+                extArtist !== curArtist;
+              const wantAlbum =
+                allowedFields.has('album') &&
+                Boolean(extAlbum) &&
+                (!onlyFillMissing || placeholder(curAlbum)) &&
+                extAlbum !== curAlbum;
+              const wantYear =
+                allowedFields.has('year') &&
+                chosen.year !== undefined &&
+                (!onlyFillMissing || curYear === undefined) &&
+                chosen.year !== curYear;
+              const wantEdition =
+                !forbidEdition &&
+                allowedFields.has('editionLabel') &&
+                Boolean(chosen.editionLabel) &&
+                (explicitEditionRequested || !curEdition) &&
+                chosen.editionLabel !== curEdition;
+
+              if (!wantTitle && !wantArtist && !wantAlbum && !wantYear && !wantEdition) return null;
+
+              return {
+                trackId: a.localTrackId,
+                ...(cur ? {} : { role: 'playable_track' as const }),
+                ...(wantTitle ? { title: extTitle } : {}),
+                ...(wantArtist ? { artist: extArtist } : {}),
+                ...(wantAlbum ? { album: extAlbum } : {}),
+                ...(wantYear ? { year: chosen.year } : {}),
+                ...(wantEdition ? { editionLabel: chosen.editionLabel } : {}),
+                confidence: chosen.score,
+                ruleSource: `confirmed:${chosen.source}:${chosen.externalReleaseId}`,
+              };
+            })
+            .filter((p): p is NonNullable<typeof p> => p !== null);
+
+      const prevAppliedBatchIds = this.extractAppliedBatchIds(existing);
+      const nextAppliedBatchIds = [...prevAppliedBatchIds];
+      const prevBorrowedBatches = Array.isArray(parsedMeta.borrowedBatches)
+        ? [...(parsedMeta.borrowedBatches as Array<Record<string, unknown>>)]
+        : [];
+      const nowTs = Date.now();
+
+      if (patches.length > 0) {
+        const receipt = this.store.applyOverlayBatch({
+          action: isBorrowOnly ? 'release-recognition-borrowed' : 'release-recognition-confirmed',
+          title: `${isBorrowOnly ? '借用发行资料' : '人工确认发行版'} · ${chosen.title} (${chosen.source})`,
+          patches,
+        });
+        affectedCount = receipt.affectedCount;
+        if (receipt.affectedCount > 0) {
+          batchId = receipt.batchId;
+          nextAppliedBatchIds.push(receipt.batchId);
+          if (isBorrowOnly) {
+            prevBorrowedBatches.push({
+              batchId: receipt.batchId,
+              source: chosen.source,
+              externalReleaseId: chosen.externalReleaseId,
+              title: chosen.title,
+              fields: [...allowedFields],
+              affectedCount: receipt.affectedCount,
+              createdAt: nowTs,
+            });
+          }
+        }
+      }
+
+      // P1-5: 彻底分离「已确认实体版次身份（A）」与「借用缺失字段来源（B）」！
+      // 无论本次借用净变动是 0 条还是 >0 条，只要已有用户确认的 exact_edition，均完整保留 A 的实体身份、来源与锁定！
+      const preserveExistingConfirmedIdentity =
+        isBorrowOnly && existing.confirmedByUser && existing.state === 'exact_edition';
+
+      const localDisplayTitle =
+        typeof parsedMeta.localDisplayTitle === 'string' && parsedMeta.localDisplayTitle
+          ? parsedMeta.localDisplayTitle
+          : freshUnit.displayTitle;
+      const localDisplayArtist =
+        typeof parsedMeta.localDisplayArtist === 'string' && parsedMeta.localDisplayArtist
+          ? parsedMeta.localDisplayArtist
+          : freshUnit.displayArtist;
+
+      if (preserveExistingConfirmedIdentity) {
+        nextState = existing.state;
+        this.store.upsertReleaseRecognition({
+          ...existing,
+          candidatesJson: JSON.stringify({
+            ...parsedMeta,
+            localDisplayTitle,
+            localDisplayArtist,
+            lightweightSig: this.computeLightweightUnitSignature(freshUnit),
+            ...(nextAppliedBatchIds.length > 0 ? { appliedBatchIds: nextAppliedBatchIds } : {}),
+            ...(prevBorrowedBatches.length > 0 ? { borrowedBatches: prevBorrowedBatches } : {}),
+          }),
+          ...(batchId ? { batchId } : {}),
+          updatedAt: nowTs,
+        });
+        return;
+      }
+
+      const nextDisplayTitle =
+        !isBorrowOnly && (allowedFields.has('album') || isMarkEditionOnly) && chosen.title && !placeholder(chosen.title)
+          ? chosen.title
+          : existing.displayTitle || localDisplayTitle;
+      const nextDisplayArtist =
+        !isBorrowOnly && allowedFields.has('artist') && chosen.artist && !placeholder(chosen.artist)
+          ? chosen.artist
+          : existing.displayArtist || localDisplayArtist;
+      const nextConfirmedByUser = isBorrowOnly && input.keepOpenForVerification ? false : true;
+
+      this.store.upsertReleaseRecognition({
+        ...existing,
+        displayTitle: nextDisplayTitle,
+        displayArtist: nextDisplayArtist,
+        state: nextState,
+        primarySource: chosen.source,
+        externalReleaseId: chosen.externalReleaseId,
+        ...(chosen.externalGroupId ? { externalGroupId: chosen.externalGroupId } : {}),
+        candidatesJson: JSON.stringify({
+          ...parsedMeta,
+          localDisplayTitle,
+          localDisplayArtist,
+          lightweightSig: this.computeLightweightUnitSignature(freshUnit),
+          ...(nextAppliedBatchIds.length > 0 ? { appliedBatchIds: nextAppliedBatchIds } : {}),
+          ...(prevBorrowedBatches.length > 0 ? { borrowedBatches: prevBorrowedBatches } : {}),
+        }),
+        // P1-4: 保留算法真实匹配度分数，用 confirmedByUser 单独标记人工确认
+        confidence: chosen.score,
+        matchedPayloadJson: JSON.stringify(chosen),
+        ...(batchId ? { batchId } : {}),
+        confirmedByUser: nextConfirmedByUser,
+        updatedAt: nowTs,
+      });
+    });
+
+    this.invalidate();
+    this.onGovernanceMutated?.();
+    return {
+      releaseUnitKey: input.releaseUnitKey,
+      state: nextState,
+      affectedCount,
+      ...(batchId ? { batchId } : {}),
+    };
+  }
+
+  async recognizeIngestDraft(
+    input: {
+      albumDirPath?: string;
+      cueTexts?: readonly string[];
+      tracks: readonly LibraryGovernanceIngestRecognitionTrackInput[];
+    },
+    customPort?: ReleaseSourceLookupPort,
+  ): Promise<LibraryGovernanceIngestRecognitionResult> {
+    const dirKey = 'ingest-draft\0draft';
+    const cueEvidence: CueHardEvidence[] = [];
+    const totalDurSec = input.tracks.reduce((acc, t) => acc + ((t.durationMs ?? 0) > 0 ? (t.durationMs ?? 0) / 1000 : 0), 0);
+    for (const cueText of input.cueTexts ?? []) {
+      cueEvidence.push(
+        extractCueHardEvidence(cueText, {
+          ...(totalDurSec > 0 ? { totalAudioSeconds: totalDurSec } : {}),
+        }),
+      );
+    }
+    if (input.albumDirPath && cueEvidence.length === 0) {
+      const diskCues = await readDirectoryCueSheetsReadonlyAsync(input.albumDirPath, {
+        ...(totalDurSec > 0 ? { totalAudioSeconds: totalDurSec } : {}),
+      });
+      cueEvidence.push(...diskCues);
+    }
+    const ripLogs = input.albumDirPath ? await readDirectoryRipLogsReadonlyAsync(input.albumDirPath) : [];
+    const cueByDir = new Map<string, readonly CueHardEvidence[]>([[dirKey, cueEvidence]]);
+    const ripLogsByDir = new Map<string, readonly RipLogHardEvidence[]>([[dirKey, ripLogs]]);
+
+    // R5 Section 7.1 + R6 #08/#09: 独立保留全部单表重复引用/重复起点告警 + 多表跨 CUE 同源冲突告警，绝不随单轨降级丢失！
+    const cueSafetyWarnings: string[] = [];
+    const preCueConflictCodes: string[] = [];
+    for (const c of cueEvidence) {
+      const msg = formatCueSafetyWarning(c);
+      if (msg && !cueSafetyWarnings.includes(msg)) {
+        cueSafetyWarnings.push(msg);
+        if (!preCueConflictCodes.includes('cue_duplicate_source_offsets')) {
+          preCueConflictCodes.push('cue_duplicate_source_offsets');
+        }
+      }
+    }
+    const crossCueWarnings = detectCrossCueSameSourceConflicts(cueEvidence);
+    for (const cw of crossCueWarnings) {
+      if (!cueSafetyWarnings.includes(cw)) cueSafetyWarnings.push(cw);
+    }
+    if (crossCueWarnings.length > 0 && !preCueConflictCodes.includes('cue_cross_sheet_same_source_conflict')) {
+      preCueConflictCodes.push('cue_cross_sheet_same_source_conflict');
+    }
+
+    const units = organizeTracksIntoReleaseUnits({
+      tracks: input.tracks.map((t) => ({
+        trackId: t.trackId,
+        assetId: t.trackId,
+        rootId: 'ingest-draft',
+        relativePath: `draft/${t.relativePath.replace(/^\/+/u, '')}`,
+        audioFormat: t.audioFormat,
+        discNumber: this.parseOrdinalNumber(t.discNumber ?? t.rawFields?.discNumber ?? t.rawFields?.disc) ?? null,
+        trackNumber: this.parseOrdinalNumber(t.trackNumber ?? t.rawFields?.trackNumber ?? t.rawFields?.track) ?? null,
+        durationMs: t.durationMs ?? null,
+        title: t.title,
+        artist: t.artist,
+        album: t.album,
+        ...(t.albumArtist ? { albumArtist: t.albumArtist } : {}),
+        year: t.year ?? null,
+        rawFields: t.rawFields ?? {},
+      })),
+      cueByDir,
+      ripLogsByDir,
+    });
+
+    const primaryUnit = units[0];
+    if (!primaryUnit) {
+      return {
+        state: 'unmatched',
+        method: 'none',
+        confidence: 0,
+        isCompilation: false,
+        isClassical: false,
+        totalUnits: 0,
+        coveredTrackIds: [],
+        uncoveredTrackIds: input.tracks.map((t) => t.trackId),
+        hardEvidenceSummary: {
+          hasDiscId: false,
+          barcodes: [],
+          catalogNumbers: [],
+          labels: [],
+          editionHints: [],
+          ripLogCount: ripLogs.length,
+          ...(cueSafetyWarnings.length > 0 ? { cueSafetyWarnings } : {}),
+        },
+        candidates: [],
+        conflictReasons: [...preCueConflictCodes],
+      };
+    }
+
+    const coveredSet = new Set(primaryUnit.tracks.map((t) => t.trackId));
+    const coveredTrackIds = [...coveredSet];
+    const uncoveredTrackIds = input.tracks.map((t) => t.trackId).filter((id) => !coveredSet.has(id));
+
+    // R5 Section 5: 联网许可关闭且无离线测试桩时，严禁自动外发任何外部查询，仅返回本地硬证据与 CUE 安全告警
+    const usesDefaultOnlinePort = !customPort && !this.releaseLookupPortOverride;
+    if (usesDefaultOnlinePort && !this.isRecognitionOnlineAllowed()) {
+      return {
+        state: 'unmatched',
+        method: 'none',
+        confidence: 0,
+        isCompilation: primaryUnit.isCompilation,
+        isClassical: primaryUnit.classical.isClassical,
+        ...(primaryUnit.classical.composer ? { classicalComposer: primaryUnit.classical.composer } : {}),
+        totalUnits: units.length,
+        coveredTrackIds,
+        uncoveredTrackIds,
+        lookupStatus: 'unavailable',
+        hardEvidenceSummary: {
+          hasDiscId: primaryUnit.evidence.discIds.length > 0,
+          ...(primaryUnit.evidence.discIds[0]?.musicBrainzDiscId
+            ? { musicBrainzDiscId: primaryUnit.evidence.discIds[0].musicBrainzDiscId }
+            : {}),
+          barcodes: primaryUnit.evidence.barcodes,
+          catalogNumbers: primaryUnit.evidence.catalogNumbers,
+          labels: primaryUnit.evidence.labels,
+          editionHints: primaryUnit.evidence.editionHints,
+          ripLogCount: primaryUnit.evidence.ripLogs.length,
+          ...(cueSafetyWarnings.length > 0 ? { cueSafetyWarnings } : {}),
+        },
+        candidates: [],
+        conflictReasons: [
+          ...(primaryUnit.structuralWarnings ?? []),
+          ...preCueConflictCodes.filter((code) => !primaryUnit.structuralWarnings?.includes(code)),
+        ],
+      };
+    }
+
+    const lookupPort = customPort ?? this.createReleaseLookupPort();
+    const outcome = await recognizeReleaseUnit(primaryUnit, lookupPort, {
+      signal: AbortSignal.timeout(15_000),
+      allowWeakCnFallback: true,
+    });
+    const liveHealth = lookupPort.getSourceHealth?.();
+    if (liveHealth) this.lastSourceHealth = liveHealth;
+    if (usesDefaultOnlinePort && !this.isRecognitionOnlineAllowed()) {
+      return {
+        state: 'unmatched',
+        method: 'none',
+        confidence: 0,
+        isCompilation: primaryUnit.isCompilation,
+        isClassical: primaryUnit.classical.isClassical,
+        ...(primaryUnit.classical.composer ? { classicalComposer: primaryUnit.classical.composer } : {}),
+        totalUnits: units.length,
+        coveredTrackIds,
+        uncoveredTrackIds,
+        lookupStatus: 'unavailable',
+        hardEvidenceSummary: {
+          hasDiscId: primaryUnit.evidence.discIds.length > 0,
+          ...(primaryUnit.evidence.discIds[0]?.musicBrainzDiscId
+            ? { musicBrainzDiscId: primaryUnit.evidence.discIds[0].musicBrainzDiscId }
+            : {}),
+          barcodes: primaryUnit.evidence.barcodes,
+          catalogNumbers: primaryUnit.evidence.catalogNumbers,
+          labels: primaryUnit.evidence.labels,
+          editionHints: primaryUnit.evidence.editionHints,
+          ripLogCount: primaryUnit.evidence.ripLogs.length,
+          ...(cueSafetyWarnings.length > 0 ? { cueSafetyWarnings } : {}),
+        },
+        candidates: [],
+        conflictReasons: [
+          ...(primaryUnit.structuralWarnings ?? []),
+          ...preCueConflictCodes.filter((code) => !primaryUnit.structuralWarnings?.includes(code)),
+        ],
+      };
+    }
+
+    for (const c of primaryUnit.evidence.cueEvidence) {
+      const msg = formatCueSafetyWarning(c);
+      if (msg && !cueSafetyWarnings.includes(msg)) cueSafetyWarnings.push(msg);
+    }
+
+    return {
+      state: outcome.state,
+      method: outcome.method,
+      confidence: outcome.confidence,
+      isCompilation: primaryUnit.isCompilation,
+      isClassical: primaryUnit.classical.isClassical,
+      ...(primaryUnit.classical.composer ? { classicalComposer: primaryUnit.classical.composer } : {}),
+      totalUnits: units.length,
+      coveredTrackIds,
+      uncoveredTrackIds,
+      ...(outcome.lookupStatus ? { lookupStatus: outcome.lookupStatus } : {}),
+      ...(outcome.partialFailure ? { partialFailure: true } : {}),
+      hardEvidenceSummary: {
+        hasDiscId: primaryUnit.evidence.discIds.length > 0,
+        ...(primaryUnit.evidence.discIds[0]?.musicBrainzDiscId
+          ? { musicBrainzDiscId: primaryUnit.evidence.discIds[0].musicBrainzDiscId }
+          : {}),
+        barcodes: primaryUnit.evidence.barcodes,
+        catalogNumbers: primaryUnit.evidence.catalogNumbers,
+        labels: primaryUnit.evidence.labels,
+        editionHints: primaryUnit.evidence.editionHints,
+        ripLogCount: primaryUnit.evidence.ripLogs.length,
+        ...(cueSafetyWarnings.length > 0 ? { cueSafetyWarnings } : {}),
+      },
+      ...(outcome.selected ? { selected: this.toContractCandidate(outcome.selected) } : {}),
+      candidates: outcome.candidates.map((c) => this.toContractCandidate(c)),
+      conflictReasons: [
+        ...outcome.conflictReasons,
+        ...(primaryUnit.structuralWarnings ?? []),
+        ...preCueConflictCodes.filter(
+          (code) => !outcome.conflictReasons.includes(code) && !primaryUnit.structuralWarnings?.includes(code),
+        ),
+      ],
+    };
   }
 }

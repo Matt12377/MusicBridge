@@ -288,7 +288,7 @@ test('BackgroundEngineManager supports local .mousa-model zip import, policy per
     });
 
     const initial = mgr.getSnapshot();
-    assert.equal(initial.tasks.length, 9);
+    assert.equal(initial.tasks.length, 10);
     assert.equal(initial.acousticModel.state, 'not_installed');
     assert.equal(initial.acousticModel.pendingTrackCount, 50);
 
@@ -1946,7 +1946,7 @@ test('Mousa 7.1.15: Media Processing Center 6-stage autoPipeline runs sequential
     assert.equal(snap.autoPipeline?.state, 'completed');
     assert.equal(snap.autoPipeline?.trigger, 'post-scan');
     assert.equal(snap.autoPipeline?.completedStages, 5);
-    assert.match(snap.autoPipeline!.summary,/跳过 2 步/u);
+    assert.match(snap.autoPipeline!.summary,/跳过 3 步/u);
     assert.deepEqual(order, [
       'rules-normalize',
       'duration-scan',

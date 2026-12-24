@@ -103,7 +103,7 @@ async function fixture(t: TestContext, relatives: string[], blockAfter = Infinit
   const create = () => createLocalScanCoordinator({ repository, datasetId, assertCurrent() {}, reader, projection: admitted.port,
     ...(order ? {readIngestOrder:order}:{}),
     onCommitted(job, _first, targeted) { committed.push(Number(job.progress.visited)); committedTargeted.push(targeted); },
-    onCompleted: async (job, context) => { completedEvents.push({ jobId: job.jobId, targeted: context?.targeted }); } });
+    onCompleted: async (job, context) => { completedEvents.push({ jobId: job.jobId, ...(context?.targeted !== undefined ? { targeted: context.targeted } : {}) }); } });
   let coordinator = create();
   t.after(async () => {
     await coordinator.close(); admitted.gate.close();

@@ -19,6 +19,7 @@ import {
   normalizeLanguageCode,
   normalizeRawGenreList,
 } from '@music-bridge/contracts';
+import { defaultProxyAwareFetch } from './proxy-fetch.js';
 
 const ALLOWED_SUBGENRES_BY_PRIMARY = new Map<PrimaryGenreCode, ReadonlySet<string>>(
   GENRE_TAXONOMY.map(g => [g.code, new Set(g.subGenres.map(s => s.code))]),
@@ -228,7 +229,7 @@ export async function lookupMusicBrainzAlbumGenre(params: {
   const url = `https://musicbrainz.org/ws/2/release-group/?query=${encodeURIComponent(query)}&fmt=json&limit=3`;
 
   try {
-    const resp = await fetch(url, {
+    const resp = await defaultProxyAwareFetch(url, {
       headers: {
         'User-Agent': 'Mousa/7.1.0 (https://mousa.local)',
         Accept: 'application/json',

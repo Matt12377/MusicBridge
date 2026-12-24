@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
+import { defaultProxyAwareFetch } from './proxy-fetch.js';
 
 const execute = promisify(execFile);
 export const normalized = (s: unknown): string => typeof s === 'string' ? s.normalize('NFC').trim() : '';
@@ -89,7 +90,7 @@ export function publicMatch(hits: PublicHit[], duration: number): Identity | und
 // 只查库，不提交录音。独立应用密钥只在主进程由本地环境注入，禁止写入日志、URL 或持久化缓存。
 export async function lookupPrint(encoded: string, duration: number, client: string, signal: AbortSignal) {
   if (!client || !/^[a-zA-Z0-9_-]{100,8192}$/u.test(encoded) || duration < 65 || duration > 900) return undefined;
-  const response = await fetch('https://api.acoustid.org/v2/lookup', {
+  const response = await defaultProxyAwareFetch('https://api.acoustid.org/v2/lookup', {
     method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     body: new URLSearchParams({ client, duration: String(Math.round(duration)), fingerprint: encoded, meta: 'recordings', format: 'json' }),
   });

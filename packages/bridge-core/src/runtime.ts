@@ -660,6 +660,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         collectionDbPath,
         store: governanceStore,
         netease,
+        isOnlineAllowed: () => fs.existsSync(path.join(path.dirname(path.resolve(collectionDbPath)), 'recognition-online.enabled')),
         onLyricsConfirmed: id => refreshConfirmedLyrics?.(id),
         onGovernanceMutated: () => {
           localCatalogReader.invalidateCache?.();
@@ -680,6 +681,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         collectionDbPath,
         store: governanceStore,
         netease,
+        isOnlineAllowed: () => fs.existsSync(path.join(path.dirname(path.resolve(collectionDbPath)), 'recognition-online.enabled')),
         onLyricsConfirmed: id => refreshConfirmedLyrics?.(id),
         onGovernanceMutated: () => {
           governanceProjector?.invalidate();
@@ -803,6 +805,70 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
             return true;
           }
           return false;
+        },
+        getReleaseRecognitionStatus: () => {
+          const st = libraryGovernance?.getReleaseRecognitionStatus();
+          if (!st) return null;
+          const mapped = mapJobState(st.state);
+          const summaryParts: string[] = [];
+          if (mapped === 'running' && st.totalReleases > 0) {
+            summaryParts.push(`本批 ${st.processedReleases}/${st.totalReleases}`);
+          }
+          if (st.exactEditionCount > 0) summaryParts.push(`精确版 ${st.exactEditionCount}`);
+          if (st.conflictCount > 0) summaryParts.push(`待确认 ${st.conflictCount}`);
+          if (st.remainingReleases && st.remainingReleases > 0) summaryParts.push(`余 ${st.remainingReleases} 张`);
+          const detail = st.currentRelease
+            ? `${st.currentRelease}${summaryParts.length ? ` · ${summaryParts.join(' · ')}` : ''}`
+            : summaryParts.join(' · ') || undefined;
+          return {
+            state: mapped,
+            current: st.processedReleases,
+            total: st.totalEligibleReleases ?? st.totalReleases,
+            ...(detail ? { detail } : {}),
+            ...(st.error ? { error: st.error } : {}),
+            ...(st.startedAt ? { startedAt: st.startedAt } : {}),
+            updatedAt: st.updatedAt,
+            canStart: mapped !== 'running',
+            canStop: mapped === 'running',
+          };
+        },
+        controlReleaseRecognition: async (action, opts) => {
+          if (!libraryGovernance) return false;
+          if (action === 'start' || action === 'resume') {
+            const st = libraryGovernance.startReleaseRecognition({
+              onlyPending: opts?.onlyPending ?? true,
+              maxReleases: opts?.maxReleases ?? 200,
+              ...(opts?.cursor ? { cursor: opts.cursor } : {}),
+              ...(opts?.scope ? { trackIds: opts.scope.tracks } : {}),
+            });
+            if (st.state === 'error') return { ok: false, message: st.error ?? '整张发行识别启动失败' };
+            return true;
+          }
+          if (action === 'stop' || action === 'pause') {
+            libraryGovernance.stopReleaseRecognition();
+            return true;
+          }
+          return false;
+        },
+        waitForReleaseRecognition: async () => {
+          if (!libraryGovernance) return null;
+          return libraryGovernance.waitForReleaseRecognitionJob();
+        },
+        getReleaseRecognitionBackfillState: () => {
+          if (!libraryGovernance) return null;
+          const cfg = libraryGovernance.getRecognitionConfig();
+          return {
+            enabled: cfg.autoBackfillEnabled !== false,
+            cursor: libraryGovernance.getRecognitionBackfillCursor(),
+            retryPendingCount: cfg.retryPendingCount ?? 0,
+          };
+        },
+        setReleaseRecognitionBackfillCursor: (cursor) => {
+          libraryGovernance?.setRecognitionBackfillCursor(cursor);
+        },
+        getAutoPipelineUserPaused: () => libraryGovernance?.getAutoPipelineUserPaused() ?? false,
+        setAutoPipelineUserPaused: (paused) => {
+          libraryGovernance?.setAutoPipelineUserPaused(paused);
         },
         getLyricsBatchStatus: () => {
           const st = libraryGovernance?.getLyricsBatchStatus();
@@ -2169,17 +2235,23 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         await traceLibraryStartup('runtime.control', () => control.start());
         runtime = 'ready';
         if (libraryGovernance && options.datasetOwnerEndpoint && governanceDbPath !== ':memory:') {
-          void options.datasetOwnerEndpoint.prepare().then(identity => {
+          // 后台治理与自动流水线严格延后到 core ready、Roon Display 恢复与网易云凭据校验全部完成之后异步启动，
+          // 避免同步全库治理批次阻塞 CoreSupervisor 启动超时或与 auth.verifyCredential 争用事件循环。
+          const bgStartTimer = setTimeout(() => {
             if (shutdownStarted || runtime !== 'ready') return;
-            const maintenanceBusy=()=>!!backgroundEngines?.hasMediaBatch()
-              || ['running','paused','unavailable'].includes(backgroundEngines?.scanActivity().state ?? '');
-            libraryGovernance?.startRecognition(identity.datasetId,mediaBusy,maintenanceBusy,audioEngine ? {
-              ready:()=>audioEngine.loudnessScanner.allowsBackfill && !shouldYieldLoudnessScanFn(),
-              measured:ids=>audioEngine.loudnessStore.measuredIds(ids),
-              launch:async(ids,stop)=>audioEngine.loudnessScanner.runIdleBatch(ids,stop),
-            } : undefined);
-            backgroundEngines?.watchScans(path.join(bgDataDir,'collection.v1.sqlite'),identity.datasetId);
-          }).catch(() => undefined);
+            void options.datasetOwnerEndpoint!.prepare().then(identity => {
+              if (shutdownStarted || runtime !== 'ready') return;
+              const maintenanceBusy=()=>!!backgroundEngines?.hasMediaBatch()
+                || ['running','paused','unavailable'].includes(backgroundEngines?.scanActivity().state ?? '');
+              libraryGovernance?.startRecognition(identity.datasetId,mediaBusy,maintenanceBusy,audioEngine ? {
+                ready:()=>audioEngine.loudnessScanner.allowsBackfill && !shouldYieldLoudnessScanFn(),
+                measured:ids=>audioEngine.loudnessStore.measuredIds(ids),
+                launch:async(ids,stop)=>audioEngine.loudnessScanner.runIdleBatch(ids,stop),
+              } : undefined);
+              backgroundEngines?.watchScans(path.join(bgDataDir,'collection.v1.sqlite'),identity.datasetId,6000,60_000);
+            }).catch(() => undefined);
+          }, 10_000);
+          bgStartTimer.unref();
         }
         scanReadAdmission?.observe();
         startupLatencyMs = Date.now() - runtimeStartedAt;

@@ -4,6 +4,7 @@ import { copyFile, lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/pr
 import { randomUUID } from 'node:crypto'
 import { ingestCommandId } from '../../../../../packages/bridge-core/src/collection/ingest-priority.js'
 import type { IngestOptions, IngestDecision, IngestFolderItem, IngestReport, Category, InboxSource } from '../../shared/ingest.js'
+import type { LibraryGovernanceCommandPayloads, LibraryGovernanceIngestRecognitionResult } from '@music-bridge/contracts'
 import { ingestCategories } from '../../shared/ingest.js'
 import { getRustMediaWorkerPool } from '../../../../../packages/bridge-core/src/library/rust-media-worker.js'
 import { embedded, renderTrack, splitCueSourceToWav, type CueSplitTrackTarget, type Tags } from './media.js'
@@ -20,6 +21,7 @@ export interface IngestPorts {
   lyrics(tags:Tags,duration:number):Promise<Buffer|undefined>
   cover(o:IngestOptions):Promise<Buffer|undefined>
   scan(dataset:string,root:string,authority:string,commandId:string,album:string):Promise<void>
+  recognize?(payload:LibraryGovernanceCommandPayloads['libraryGovernance.recognizeIngestDraft']):Promise<LibraryGovernanceIngestRecognitionResult>
 }
 export interface IngestServiceOptions {
   cacheInbox?: string
@@ -399,6 +401,61 @@ export class IngestService {
       extraNotes.push(`已完成 ${expected.size} 首单曲 WAV 无损分轨，并在同专辑目录保留 ${expectedMasters.size} 份整轨母带备份（CDImage.wav + UTF-8 CUE），整盘与逐轨 PCM SHA-256 100% 校验一致`)
     }
     return {staged,options:{...o,tracks},proof,extraNotes}
+  }
+  async recognize(id:string):Promise<LibraryGovernanceIngestRecognitionResult> {
+    return this.exclusive(async()=>{
+      const scope=this.current
+      requireGate(scope&&scope.id===id,'请重新打开待预检专辑。')
+      requireGate(typeof this.ports.recognize==='function','当前环境暂未启用多源发行识别服务。')
+      this.state='正在提取 CUE / 抓轨日志与多源发行证据'
+      const cueTexts:string[]=[]
+      let totalCueChars=0
+      const MAX_TOTAL_CUE_CHARS=2*1024*1024
+      for (const file of scope.original.files.files) {
+        if (cueTexts.length>=32) break
+        if (file.ext!=='cue' || file.bytes<=0 || file.bytes>256*1024) continue
+        const raw=await boundedFile(path.join(scope.original.files.dir,file.rel),256*1024).catch(()=>undefined)
+        if (!raw) continue
+        let text=''
+        if (raw.length>=2 && raw[0]===0xff && raw[1]===0xfe) {
+          text=new TextDecoder('utf-16le').decode(raw.subarray(2))
+        } else {
+          try {
+            text=new TextDecoder('utf-8',{fatal:true}).decode(raw)
+          } catch {
+            try { text=new TextDecoder('gb18030').decode(raw) } catch { text=raw.toString('utf8') }
+          }
+        }
+        text=text.replace(/^\uFEFF/u,'')
+        if (text.trim()) {
+          if (totalCueChars+text.length>MAX_TOTAL_CUE_CHARS) break
+          cueTexts.push(text)
+          totalCueChars+=text.length
+        }
+      }
+      const tracks=scope.original.songs.map((song,idx)=>{
+        const tags=song.info?.tags
+        const yearNum=tags?.year && /^\d{4}$/u.test(tags.year) ? Number(tags.year) : null
+        return {
+          trackId:String(song.id),
+          relativePath:song.entry.rel,
+          audioFormat:song.entry.ext.toUpperCase(),
+          discNumber:song.entry.disc||1,
+          trackNumber:tags?.number||idx+1,
+          durationMs:song.info ? Math.round(song.info.seconds*1000) : null,
+          title:tags?.title||path.parse(song.entry.rel).name,
+          artist:tags?.performer||tags?.artist||'',
+          album:tags?.album||scope.name,
+          albumArtist:tags?.artist||undefined,
+          year:yearNum,
+        }
+      })
+      return await this.ports.recognize!({
+        albumDirPath:scope.original.files.dir,
+        ...(cueTexts.length>0 ? {cueTexts} : {}),
+        tracks,
+      })
+    })
   }
   async prepare(id:string,opts:IngestOptions,supplement:boolean) {
     return this.exclusive(async()=>{

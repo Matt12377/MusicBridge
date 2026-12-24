@@ -56,6 +56,9 @@ export function ingestHandler(core:CoreSupervisor, trusted:(event:IpcMainInvokeE
         case 'prepare':
           requireGate(owner===frame && typeof a==='string' && b && typeof b==='object' && typeof c==='boolean','预检会话已失效。')
           return await service.prepare(a,b as IngestOptions,c)
+        case 'recognize':
+          requireGate(owner===frame && typeof a==='string','预检会话已失效。')
+          return await service.recognize(a)
         case 'commit':{
           requireGate(owner===frame && typeof a==='string' && b && typeof b==='object','请重新预检。')
           const sourceNote = service.isFromNasInbox(a)

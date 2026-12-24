@@ -411,7 +411,7 @@ function computeSqliteFileStatKey(dbPath: string): string {
   }
 }
 
-function loadGovernanceVisibilityReadonly(
+export function loadGovernanceVisibilityReadonly(
   dataDirectory: string | null,
   prevCache: { path: string; statKey: string; snapshot: GovernanceVisibilitySnapshot } | null,
 ): { cache: { path: string; statKey: string; snapshot: GovernanceVisibilitySnapshot } | null; snapshot: GovernanceVisibilitySnapshot } {
@@ -437,6 +437,7 @@ function loadGovernanceVisibilityReadonly(
   let db: DatabaseSync | undefined;
   let overlayMetaMaxUpdated = 0;
   let durationMaxScanned = 0;
+  const revisionSeqs: Array<[string, number]> = [];
   try {
     db = new DatabaseSync(govDbPath, { readOnly: true });
     db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 500;');
@@ -548,6 +549,17 @@ function loadGovernanceVisibilityReadonly(
         }
       }
     }
+
+    if (tables.has('governance_revisions')) {
+      const revRows = db
+        .prepare("SELECT domain, seq FROM governance_revisions WHERE domain IN ('overlay', 'duration', 'bindings') ORDER BY domain ASC")
+        .all() as Array<{ domain?: string; seq?: number }>;
+      for (const r of revRows) {
+        if (typeof r.domain === 'string' && typeof r.seq === 'number' && Number.isSafeInteger(r.seq)) {
+          revisionSeqs.push([r.domain, r.seq]);
+        }
+      }
+    }
   } catch {
     return { cache: prevCache, snapshot: prevCache?.snapshot ?? EMPTY_GOVERNANCE_SNAPSHOT };
   } finally {
@@ -570,6 +582,7 @@ function loadGovernanceVisibilityReadonly(
     overlayMetaMaxUpdated,
     durationByAssetId.size,
     durationMaxScanned,
+    revisionSeqs,
   ]).slice(0, 24);
   const snapshot: GovernanceVisibilitySnapshot = {
     statKey,
@@ -3071,7 +3084,7 @@ export function createDesktopMobileOnePort(options: {
     const dbFileStat = computeSqliteFileStatKey(opened.dbPath);
     const statHash = sha256Json(dbFileStat).slice(0, 8);
     const libraryRevision = `${ledgerWatermark}:${rf}:${Number(trRow?.mr ?? 0)}:${Number(trRow?.cnt ?? 0)}:${Number(ovRow?.mr ?? 0)}:${Number(ovRow?.cnt ?? 0)}:${Number(obRow?.mr ?? 0)}:${Number(obRow?.cnt ?? 0)}:${Number(asRow?.mr ?? 0)}:${Number(asRow?.cnt ?? 0)}:${statHash}`;
-    const cacheKey = `${opened.dbPath}|${libraryRevision}|${gov.statKey}|${management.fingerprint}|${dbFileStat}`;
+    const cacheKey = `${opened.dbPath}|${libraryRevision}|${gov.fingerprint}|${management.fingerprint}|${dbFileStat}`;
     return { ledgerWatermark, rootsFingerprint, libraryRevision, cacheKey };
   }
 
@@ -4514,19 +4527,31 @@ export function createDesktopMobileOnePort(options: {
         }
       }
     }
-    // If titleHints exist for a non-heart caller and durationMissingByWorkKey is non-empty, avoid full scan
+    // If titleHints exist for a non-heart caller and durationMissingByWorkKey is non-empty,
+    // scan ONLY the tiny subset of tracks actually lacking DB duration (instead of all 150k blobs!).
     if (compactIndex.durationMissingByWorkKey.size > 0 && titleHints && titleHints.size > 0) {
+      const hintBases: string[] = [];
       for (const [recId, rawTitle] of titleHints.entries()) {
         if (!targetSet.has(recId) || byRec.has(recId) || !rawTitle.trim()) continue;
         const base = stripVersionParentheticals(rawTitle).trim().toLocaleLowerCase();
-        if (!base) continue;
+        if (base) hintBases.push(base);
+      }
+      if (hintBases.length > 0) {
+        const missingDurUuidSet = new Set<string>();
+        for (const list of compactIndex.durationMissingByWorkKey.values()) {
+          for (const u of list) missingDurUuidSet.add(u);
+        }
         const blobs = compactIndex.nonHiddenSearchBlobs;
         const uuids = compactIndex.nonHiddenTrackUuids;
         for (let i = 0; i < blobs.length; i++) {
           const candUuid = uuids[i]!;
-          if (gov.wholeDiscOverlayTrackIds.has(candUuid)) continue;
-          if (blobs[i]!.includes(base)) {
-            indexedCandidateUuidSet.add(candUuid);
+          if (!missingDurUuidSet.has(candUuid) || gov.wholeDiscOverlayTrackIds.has(candUuid)) continue;
+          const blob = blobs[i]!;
+          for (const base of hintBases) {
+            if (blob.includes(base)) {
+              indexedCandidateUuidSet.add(candUuid);
+              break;
+            }
           }
         }
       }

@@ -316,9 +316,54 @@ function parseMp4Header(buf: Buffer): ParsedAudioHeader | null {
   return null;
 }
 
+async function parseMp4DurationFromFile(filePath: string, fileSize: number): Promise<ParsedAudioHeader | null> {
+  // R6 #10: 受限分块定位顶层 ISO BMFF box（跳过前置 mdat），只读少量 box 头与 moov 前部，零解码、零全文件读取
+  let handle: fs.FileHandle | undefined;
+  try {
+    handle = await fs.open(filePath, 'r');
+    const hdr = Buffer.allocUnsafe(16);
+    let pos = 0;
+    for (let step = 0; step < 64 && pos + 8 <= fileSize; step += 1) {
+      const { bytesRead } = await handle.read(hdr, 0, Math.min(16, fileSize - pos), pos);
+      if (bytesRead < 8) break;
+      const size32 = hdr.readUInt32BE(0);
+      const boxType = hdr.subarray(4, 8).toString('ascii');
+      let boxSize: number;
+      let headerLen = 8;
+      if (size32 === 1) {
+        if (bytesRead < 16) break;
+        const big = hdr.readBigUInt64BE(8);
+        if (big > BigInt(Number.MAX_SAFE_INTEGER)) break;
+        boxSize = Number(big);
+        headerLen = 16;
+      } else if (size32 === 0) {
+        boxSize = fileSize - pos;
+      } else {
+        boxSize = size32;
+      }
+      if (!Number.isFinite(boxSize) || boxSize < headerLen || pos + boxSize > fileSize + 8) break;
+      if (boxType === 'moov') {
+        const readLen = Math.min(boxSize, 1_048_576, fileSize - pos);
+        const moovBuf = Buffer.allocUnsafe(readLen);
+        const { bytesRead: mRead } = await handle.read(moovBuf, 0, readLen, pos);
+        if (mRead > 0) {
+          return parseMp4Header(moovBuf.subarray(0, mRead));
+        }
+        return null;
+      }
+      pos += boxSize;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 /**
  * 极速只读音频文件头解析器：自动跳过大于 64KB 的前置 ID3v2 封面标签，
- * 按真实文件魔数优先分发（兼容错写扩展名的文件），仅读取 64KB 有效音频头，零解码、零写盘、绝不转码。
+ * 按真实文件魔数优先分发（兼容错写扩展名的文件），MP4/M4A 支持受限顶层 box 寻址读取后置 moov/mvhd，零解码、零写盘、绝不转码。
  */
 export async function parseAudioHeaderDuration(filePath: string): Promise<ParsedAudioHeader | null> {
   const head = await readAudioPayloadHead(filePath, 65_536);
@@ -336,6 +381,9 @@ export async function parseAudioHeaderDuration(filePath: string): Promise<Parsed
     if (m4 === 'FRM8') return parseDffHeader(buf, fileSize);
     if (m4 === 'FORM') return parseAiffHeader(buf);
     if (m4 === 'MAC ') return parseApeHeader(buf);
+    if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+      return parseMp4Header(buf) ?? (await parseMp4DurationFromFile(filePath, fileSize));
+    }
   }
 
   // 2. 回退到按扩展名解析（MP3 / M4A / MP4 等无固定 4 字节魔数的封装）
@@ -359,7 +407,8 @@ export async function parseAudioHeaderDuration(filePath: string): Promise<Parsed
       return parseMp3Header(buf, fileSize, payloadOffset);
     case '.m4a':
     case '.mp4':
-      return parseMp4Header(buf);
+    case '.m4b':
+      return parseMp4Header(buf) ?? (await parseMp4DurationFromFile(filePath, fileSize));
     default:
       return null;
   }

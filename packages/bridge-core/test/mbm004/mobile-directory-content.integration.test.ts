@@ -459,7 +459,7 @@ test('目录内容：纯目录库（无 local_catalog_editions）最近添加按
           catalogPlaybackEnabled: true,
         },
       });
-      assert.ok(!('kind' in detail) && detail.items.length === 1 && detail.items[0]!.id === id);
+      assert.ok(!('kind' in detail) && 'items' in detail && detail.items.length === 1 && detail.items[0]!.id === id);
     }
     assert.equal((await c.dispatch({ action: 'revalidate', scope: c.scope, snapshotId: page1.snapshotId })).kind, 'content-revalidated');
 
