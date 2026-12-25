@@ -23,7 +23,7 @@ import type {
   RemoteCoreTunnelState,
   TrackSummary,
   LocalPlayAction, LocalPlayRequest, ArtistCatalogPlayRequest,
-  MousaDaily35Item, MousaHeartPlaylistEntry, MousaHeartSourceKind, MousaLocalChannelId, MousaLocalChannelTrackItem, MousaRecentLocalAlbum, MousaRecordingSummary,
+  MousaDaily35Item, MousaHeartbeatMode, MousaHeartbeatTrackItem, MousaHeartPlaylistEntry, MousaHeartSourceKind, MousaLocalChannelId, MousaLocalChannelTrackItem, MousaRecentLocalAlbum, MousaRecordingSummary,
 } from '@music-bridge/contracts'
 import * as localWorkbenchDto from '@music-bridge/contracts'
 import type { AppInfo } from '../../preload/api.js'
@@ -1017,6 +1017,7 @@ const netease = useNeteaseLibrary({
     recentTracks.value = []
     cancelMousaQueueWork()
     dailyQueue.value = null
+    heartbeatQueueId.value = null
     mousaDaily35.resetOnAccountChange()
   },
   onError: recordActionError,
@@ -1713,7 +1714,11 @@ async function playAllDailyRecommendations(): Promise<void> {
   await playback.playTracks(dailyRecommendations.value.tracks)
 }
 
-const mousaDaily35 = useMousaDaily35(() => window.musicBridge.mousaDaily35)
+const mousaDaily35 = useMousaDaily35(() => window.musicBridge.mousaDaily35, {
+  onHeartbeatReplacements: items => {
+    void replaceUpcomingHeartbeatRecordings(items)
+  },
+})
 const backgroundEngines = useBackgroundEngines()
 const smartPlaylist = useSmartPlaylist()
 const focusEnginesNonce = ref(0)
@@ -1963,7 +1968,57 @@ watch(() => mousaDaily35.heartsQuery.value, () => {
   }, 220)
 })
 
-watch(playbackState, snapshot => mousaDaily35.listening.observe(snapshot))
+const heartbeatQueueId = ref<string | null>(null)
+let heartbeatReplenishing = false
+let heartbeatExhausted = false
+let heartbeatConsecutiveEmpty = 0
+let heartbeatRetryAfterMs = 0
+const HEARTBEAT_MAX_UPCOMING = 24
+
+function resetHeartbeatReplenishBackoff(): void {
+  heartbeatExhausted = false
+  heartbeatConsecutiveEmpty = 0
+  heartbeatRetryAfterMs = 0
+}
+
+watch(playbackState, snapshot => {
+  mousaDaily35.listening.observe(snapshot)
+  const activeHbQueue = heartbeatQueueId.value
+  if (!activeHbQueue || !mousaDaily35.heartbeatSession.value) return
+  const currentQid = snapshot?.queue.queueId
+  if (!currentQid) return
+  if (currentQid !== activeHbQueue) {
+    // 用户主动切去了其他歌单/专辑队列，静默结束当前心动电台跟踪
+    heartbeatQueueId.value = null
+    resetHeartbeatReplenishBackoff()
+    mousaDaily35.stopHeartbeat()
+    return
+  }
+  const remaining = snapshot.queue.items.length - 1 - snapshot.queue.index
+  if (remaining <= 3 && !heartbeatReplenishing && !heartbeatExhausted && Date.now() >= heartbeatRetryAfterMs) {
+    heartbeatReplenishing = true
+    void (async () => {
+      try {
+        const nextItems = await mousaDaily35.fetchNextHeartbeat(8)
+        if (heartbeatQueueId.value !== activeHbQueue) return
+        if (nextItems.length > 0) {
+          resetHeartbeatReplenishBackoff()
+          await appendHeartbeatRecordings(nextItems, false)
+        } else {
+          // 候选池耗尽或临时异常：禁止在每次进度刷新中热循环刷 IPC
+          heartbeatConsecutiveEmpty += 1
+          if (heartbeatConsecutiveEmpty >= 2) {
+            heartbeatExhausted = true
+          } else {
+            heartbeatRetryAfterMs = Date.now() + 30_000
+          }
+        }
+      } finally {
+        heartbeatReplenishing = false
+      }
+    })()
+  }
+})
 
 const mixedQueue = createMousaQueueCoordinator()
 const dailyQueue = ref<Daily35QueueBinding | null>(null)
@@ -2010,6 +2065,7 @@ function createMousaPlaybackDeps(current: () => boolean, request?: Daily35PlayRe
     playLocalLibrarySelection: (req: LocalPlayRequest) => playback.playLocalLibrarySelection(req),
     playNeteaseTrack: (track: TrackSummary) => playTrack(track),
     appendNeteaseTrackSilent: (track: TrackSummary) => playback.appendTrack(track, undefined, { silent: true }),
+    insertNeteaseTrackNextSilent: (track: TrackSummary) => playback.insertTrackNext(track, undefined, { silent: true }),
     isStillCurrent,
     beginPlaybackSession: input => {
       if (!isStillCurrent()) return
@@ -2047,6 +2103,180 @@ async function playMousaDaily35(request: Daily35PlayRequest): Promise<void> {
       { issueId: request.issue.issueId, dailyItems: items, directStart: !!request.start },
     )
   })
+}
+
+async function trimHeartbeatUpcomingOverflow(qid: string, maxUpcoming = HEARTBEAT_MAX_UPCOMING): Promise<void> {
+  const queue = playbackState.value?.queue
+  if (!queue || queue.queueId !== qid || !queue.revision || queue.context) return
+  const upcoming = queue.items.slice(queue.index + 1)
+  if (upcoming.length <= maxUpcoming) return
+  const toRemove = upcoming
+    .slice(maxUpcoming)
+    .map(item => item.entryId)
+    .filter((id): id is string => Boolean(id))
+  if (!toRemove.length) return
+  try {
+    const updated = await window.musicBridge.editPlaybackQueue({
+      queueId: queue.queueId,
+      expectedRevision: queue.revision,
+      action: 'REMOVE',
+      entryIds: toRemove,
+    })
+    playback.applyPlaybackState(updated)
+  } catch {
+    // 队列修订并发变动时静默跳过修剪
+  }
+}
+
+async function replaceUpcomingHeartbeatRecordings(
+  items: readonly MousaHeartbeatTrackItem[],
+): Promise<void> {
+  const qid = heartbeatQueueId.value
+  if (!qid || !items.length) return
+  const queue = playbackState.value?.queue
+  if (!queue || queue.queueId !== qid) return
+  resetHeartbeatReplenishBackoff()
+  // 先移除紧邻当前播放之后的旧待播曲目，再按顺序插入漂移后的紧邻替代曲（PLAY_NEXT_MB_QUEUE）
+  if (queue.revision && !queue.context) {
+    const staleUpcoming = queue.items
+      .slice(queue.index + 1, queue.index + 1 + items.length)
+      .map(entry => entry.entryId)
+      .filter((id): id is string => Boolean(id))
+    if (staleUpcoming.length > 0) {
+      try {
+        const updated = await window.musicBridge.editPlaybackQueue({
+          queueId: queue.queueId,
+          expectedRevision: queue.revision,
+          action: 'REMOVE',
+          entryIds: staleUpcoming,
+        })
+        playback.applyPlaybackState(updated)
+      } catch {
+        // 若修订已变更仍继续紧邻插播，避免丢弃漂移结果
+      }
+    }
+  }
+  const deps = createMousaPlaybackDeps(() => heartbeatQueueId.value === qid && playbackState.value?.queue.queueId === qid)
+  const target = await window.musicBridge.getLocalLibraryPlaybackTarget().catch(() => null)
+  const cachedTarget = { resolved: true as const, value: target }
+  let inserted = 0
+  // 逆序执行 PLAY_NEXT_MB_QUEUE，使 items[0] 紧接当前曲目之后依次播放
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!
+    if (heartbeatQueueId.value !== qid || playbackState.value?.queue.queueId !== qid) break
+    const outcome = await dispatchMousaRecordingAction(
+      item.recording,
+      'PLAY_NEXT_MB_QUEUE',
+      { origin: 'heartbeat', selectionMode: 'automatic' },
+      deps,
+      cachedTarget,
+    )
+    if (outcome.status === 'accepted') inserted += 1
+  }
+  await trimHeartbeatUpcomingOverflow(qid)
+  if (inserted > 0) {
+    showToast('已根据你的切歌偏好替换后续心动曲目')
+  }
+}
+
+async function appendHeartbeatRecordings(
+  items: readonly MousaHeartbeatTrackItem[],
+  notifyDrift = true,
+): Promise<void> {
+  const qid = heartbeatQueueId.value
+  if (!qid || !items.length) return
+  const queue = playbackState.value?.queue
+  if (!queue || queue.queueId !== qid) return
+  const currentUpcoming = Math.max(0, queue.items.length - 1 - queue.index)
+  const room = Math.max(0, HEARTBEAT_MAX_UPCOMING - currentUpcoming)
+  if (room === 0) return
+  const capped = items.slice(0, room)
+  const deps = createMousaPlaybackDeps(() => heartbeatQueueId.value === qid && playbackState.value?.queue.queueId === qid)
+  const target = await window.musicBridge.getLocalLibraryPlaybackTarget().catch(() => null)
+  const cachedTarget = { resolved: true as const, value: target }
+  let appended = 0
+  for (const item of capped) {
+    if (heartbeatQueueId.value !== qid || playbackState.value?.queue.queueId !== qid) break
+    const outcome = await dispatchMousaRecordingAction(
+      item.recording,
+      'APPEND_MB_QUEUE',
+      { origin: 'heartbeat', selectionMode: 'automatic' },
+      deps,
+      cachedTarget,
+    )
+    if (outcome.status === 'accepted') appended += 1
+  }
+  if (notifyDrift && appended > 0) {
+    showToast('已根据你的切歌偏好微调后续心动曲目')
+  }
+}
+
+async function startHeartbeatMode(
+  seedRecording?: MousaRecordingSummary,
+  opts?: { mode?: MousaHeartbeatMode; localOnly?: boolean },
+): Promise<void> {
+  resetHeartbeatReplenishBackoff()
+  const batch = await mousaDaily35.startHeartbeat({
+    ...(seedRecording ? { seedRecordingId: seedRecording.recordingId } : {}),
+    ...(opts?.mode ? { mode: opts.mode } : {}),
+    ...(opts?.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
+    batchSize: 12,
+  })
+  if (!batch || !batch.items.length) {
+    if (mousaDaily35.heartbeatError.value) showToast(mousaDaily35.heartbeatError.value)
+    return
+  }
+  ++localChannelQueueGeneration
+  heartbeatQueueId.value = null
+  await mixedQueue.replace(async current => {
+    const deps = createMousaPlaybackDeps(current)
+    const origBegin = deps.beginPlaybackSession
+    deps.beginPlaybackSession = input => {
+      origBegin(input)
+      const qid = playbackState.value?.queue.queueId
+      if (qid && current()) heartbeatQueueId.value = qid
+    }
+    const outcome = await playAllMousaRecordingsOrchestrated(
+      batch.items.map(i => i.recording),
+      'heartbeat',
+      false,
+      deps,
+      { directStart: true },
+    )
+    if (outcome.startedCount > 0 && current()) {
+      const localPct = Math.round(batch.localMatchRate * 100)
+      showToast(`已开启心动模式 · 起点《${batch.anchor.recording.title}》（本地无损 ${localPct}%）`)
+    }
+  })
+}
+
+async function changeHeartbeatMode(mode: MousaHeartbeatMode): Promise<void> {
+  mousaDaily35.setHeartbeatMode(mode)
+  resetHeartbeatReplenishBackoff()
+  if (!mousaDaily35.heartbeatSession.value) return
+  const more = await mousaDaily35.fetchNextHeartbeat(4)
+  if (more.length > 0) {
+    await replaceUpcomingHeartbeatRecordings(more)
+  }
+  const label = mode === 'familiar' ? '偏熟悉' : mode === 'discovery' ? '偏探索' : '均衡'
+  showToast(`心动节奏已切换为「${label}」`)
+}
+
+async function toggleHeartbeatLocalOnly(localOnly: boolean): Promise<void> {
+  mousaDaily35.setHeartbeatLocalOnly(localOnly)
+  if (mousaDaily35.heartbeatSession.value) {
+    await startHeartbeatMode(mousaDaily35.heartbeatSession.value.anchor.recording, {
+      mode: mousaDaily35.heartbeatMode.value,
+      localOnly,
+    })
+  }
+}
+
+function stopHeartbeatMode(): void {
+  heartbeatQueueId.value = null
+  resetHeartbeatReplenishBackoff()
+  mousaDaily35.stopHeartbeat()
+  showToast('已退出心动模式')
 }
 
 async function sendLocalChannelTrackAction(
@@ -2844,6 +3074,10 @@ onUnmounted(() => {
           :error="mousaDaily35.heartsError.value"
           :source-filter="mousaDaily35.heartsSourceFilter.value"
           :query="mousaDaily35.heartsQuery.value"
+          :heartbeat-session="mousaDaily35.heartbeatSession.value"
+          :heartbeat-loading="mousaDaily35.heartbeatLoading.value"
+          :heartbeat-mode="mousaDaily35.heartbeatMode.value"
+          :heartbeat-local-only="mousaDaily35.heartbeatLocalOnly.value"
           @back="navigateCatalogSource({ type: 'local-hub' })"
           @update:source-filter="mousaDaily35.heartsSourceFilter.value = $event"
           @update:query="mousaDaily35.heartsQuery.value = $event"
@@ -2851,6 +3085,10 @@ onUnmounted(() => {
           @open-daily35="navigateSource({ type: 'mousa-daily35' })"
           @play="playMousaRecording"
           @play-all="playAllMousaRecordings(mousaDaily35.heartsPage.value.items.map(i => i.recording), 'heart-playlist', $event)"
+          @start-heartbeat="startHeartbeatMode($event)"
+          @change-heartbeat-mode="changeHeartbeatMode($event)"
+          @toggle-heartbeat-local-only="toggleHeartbeatLocalOnly($event)"
+          @stop-heartbeat="stopHeartbeatMode"
           @open-album="openRecordingAlbum"
           @unheart-source="unheartMousaSource"
           @load-more="mousaDaily35.loadHearts({ offset: mousaDaily35.heartsPage.value.items.length, append: true })"
@@ -2865,12 +3103,22 @@ onUnmounted(() => {
           :loading="mousaDaily35.daily35Loading.value"
           :error="mousaDaily35.daily35Error.value"
           :audition-exclude-mode="mousaDaily35.auditionExcludeMode.value"
+          :local-only="mousaDaily35.daily35LocalOnly.value"
+          :heartbeat-session="mousaDaily35.heartbeatSession.value"
+          :heartbeat-loading="mousaDaily35.heartbeatLoading.value"
+          :heartbeat-mode="mousaDaily35.heartbeatMode.value"
+          :heartbeat-local-only="mousaDaily35.heartbeatLocalOnly.value"
           @back="navigateCatalogSource({ type: 'local-hub' })"
           @refresh="mousaDaily35.loadDaily35(true)"
           @sync-hearts="mousaDaily35.syncHearts()"
           @open-hearts="navigateSource({ type: 'mousa-hearts' })"
           @open-netease-daily="navigate('daily-recommendations')"
           @toggle-audition-mode="mousaDaily35.setAuditionExcludeMode($event)"
+          @toggle-local-only="mousaDaily35.setDaily35LocalOnly($event)"
+          @start-heartbeat="startHeartbeatMode($event)"
+          @change-heartbeat-mode="changeHeartbeatMode($event)"
+          @toggle-heartbeat-local-only="toggleHeartbeatLocalOnly($event)"
+          @stop-heartbeat="stopHeartbeatMode"
           @play="playMousaDaily35"
           @toggle-heart="toggleMousaDaily35Heart"
           @open-album="openRecordingAlbum"

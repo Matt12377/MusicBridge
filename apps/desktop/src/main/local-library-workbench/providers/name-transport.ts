@@ -1,8 +1,20 @@
+import { randomUUID } from 'node:crypto'
 import {
   abortable, boundedInteger, checkSignal, deadline, fail, LocalProviderError, parseJson, record, safeProviderError, utf8,
 } from './boundaries.js'
 
 export type LocalNameBackend = 'ollama' | 'vllm' | 'cloud'
+export interface LocalNameAiHubOptions {
+  priority?: 'realtime' | 'interactive' | 'batch'
+  privacy?: 'local_only' | 'redacted_cloud' | 'cloud_allowed'
+  traceId?: string
+}
+export interface LocalNameAiHubReceipt {
+  requestId: string | null
+  instanceId: string | null
+  backendLocality: string | null
+  traceId: string | null
+}
 /** 只由 Main 设置与保险库解析；Renderer 只可传 backend，不可传此对象。 */
 export interface LocalNameConfiguration {
   baseUrl: string
@@ -10,12 +22,16 @@ export interface LocalNameConfiguration {
   requiresSecret?: boolean
   /** 默认超时为 30 秒；此字段不进入公开合同。 */
   keepAlive?: string
+  /** 可选 AI Hub 共享协议契约 v1 控制头配置；未设置时 100% 沿用原直连路径。 */
+  aiHub?: LocalNameAiHubOptions
 }
 export interface LocalNameTransportOptions {
   getConfiguration(backend: LocalNameBackend): LocalNameConfiguration | null | Promise<LocalNameConfiguration | null>
   resolveSecret?(backend: LocalNameBackend, configuration: LocalNameConfiguration, signal: AbortSignal): string | null | Promise<string | null>
   /** Main 受控测试注入；默认使用 Node 的 fetch，不自动重试或跟随重定向。 */
   fetch?: typeof globalThis.fetch
+  /** 可选 Main 侧只读响应头回执（仅记录脱敏请求/实例标识，不改变公开合同正文）。 */
+  onAiHubReceipt?(receipt: LocalNameAiHubReceipt): void
   timeoutMs?: number
   unloadTimeoutMs?: number
   maxResponseBytes?: number
@@ -41,6 +57,10 @@ const prompt = (value: unknown): string => {
   if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value, 'utf8') > 64 * 1024 || /\u0000/u.test(value)) return fail('input')
   return value
 }
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase()
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+}
 function configuredEndpoint(backend: LocalNameBackend, configuration: LocalNameConfiguration): URL {
   const base = typeof configuration.baseUrl === 'string' ? configuration.baseUrl.trim() : ''
   if (!base || base.length > 2048 || /[\u0000-\u0020\u007f\\]/u.test(base)) return fail('configuration')
@@ -48,6 +68,8 @@ function configuredEndpoint(backend: LocalNameBackend, configuration: LocalNameC
   try { url = new URL(base) } catch { return fail('configuration') }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash
     || (backend === 'cloud' && url.protocol !== 'https:')) return fail('configuration')
+  // AI Hub 试点携带 Bearer 密钥：禁止向非回环明文 http:// 地址发送凭据。
+  if (configuration.aiHub && url.protocol !== 'https:' && !isLoopbackHost(url.hostname)) return fail('configuration')
   if (typeof configuration.model !== 'string' || !configuration.model.trim()
     || Buffer.byteLength(configuration.model, 'utf8') > 512 || /[\u0000-\u001f\u007f]/u.test(configuration.model)) return fail('configuration')
   const path = url.pathname.replace(/\/+$/u, '')
@@ -288,6 +310,12 @@ export function createLocalNameTransport(options: LocalNameTransportOptions): Tr
           if ((configuration.requiresSecret ?? request.backend === 'cloud') && !key) return fail('configuration')
           const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'application/json' }
           if (key) headers.Authorization = `Bearer ${key}`
+          const useAiHubHeaders = request.backend === 'vllm' && (Boolean(configuration.aiHub) || model.startsWith('cap:'))
+          if (useAiHubHeaders) {
+            headers['X-Hub-Priority'] = configuration.aiHub?.priority ?? 'interactive'
+            headers['X-Hub-Privacy'] = configuration.aiHub?.privacy ?? 'local_only'
+            headers['X-Trace-Id'] = configuration.aiHub?.traceId ?? randomUUID()
+          }
           const messages = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }]
           const keepAlive = configuration.keepAlive ?? '30s'
           if (request.backend === 'ollama' && (typeof keepAlive !== 'string' || !/^(?:0|\d{1,4}s|\d{1,3}m)$/u.test(keepAlive))) return fail('configuration')
@@ -299,6 +327,14 @@ export function createLocalNameTransport(options: LocalNameTransportOptions): Tr
           checkSignal(scope.signal)
           if (request.backend === 'ollama') ollama = { endpoint, model }
           const response = await fetchResponse(resources, endpoint, { method: 'POST', headers, body: JSON.stringify(body) }, scope.signal)
+          if (useAiHubHeaders && options.onAiHubReceipt) {
+            options.onAiHubReceipt({
+              requestId: response.headers.get('x-hub-request-id'),
+              instanceId: response.headers.get('x-hub-instance-id'),
+              backendLocality: response.headers.get('x-hub-backend-locality'),
+              traceId: response.headers.get('x-trace-id'),
+            })
+          }
           let result: string
           try { result = await receiveContent(response, request.backend, scope.signal, limits, resources) }
           finally { closeNameBody(resources, response) }

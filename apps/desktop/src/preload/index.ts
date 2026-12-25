@@ -511,6 +511,9 @@ contextBridge.exposeInMainWorld(
       getLocalChannelPreviews: (request) => invokePerformance('mousaDaily35:local-channel-previews', request ?? {}),
       getLocalArtworkBatch: (request) => invokePerformance('mousaDaily35:local-artwork-batch', request),
       getRecentLocalAlbums: (request) => invokePerformance('mousaDaily35:recent-local-albums', request ?? {}),
+      heartbeatStart: (request) => invokePerformance('mousaDaily35:heartbeat-start', request ?? {}),
+      heartbeatNext: (request) => invokePerformance('mousaDaily35:heartbeat-next', request),
+      heartbeatFeedback: (request) => invokePerformance('mousaDaily35:heartbeat-feedback', request),
     },
     {
       getMonograph: (request) => invokePerformance('cassetteCatalog:book-monograph', request),

@@ -697,7 +697,7 @@ parentPort.on('message', (msg) => {
 export class FileAudioIndexPort implements AudioIndexPort {
   private readonly indexRootDir: string;
   private bundle: LoadedMetaBundle | null = null;
-  private cachedUnindexed: { path: string; version: string; count: number; checkedAt: number } | null = null;
+  private cachedUnindexed: { path: string; version: string; collectionStamp: string; count: number; checkedAt: number } | null = null;
   private lastPointerCheckMs = 0;
   private vectorWorker: Worker | null = null;
   private nextWorkerReqId = 1;
@@ -846,23 +846,37 @@ export class FileAudioIndexPort implements AudioIndexPort {
     const b = this.ensureMetaLoaded();
     const version = b?.version ?? 'none';
     const now = Date.now();
+    let collectionStamp = '';
+    try {
+      const st = statSync(collectionDbPath);
+      let walStamp = '';
+      try {
+        const wst = statSync(`${collectionDbPath}-wal`);
+        walStamp = `${wst.size}:${Math.trunc(wst.mtimeMs)}`;
+      } catch {
+        walStamp = 'no-wal';
+      }
+      collectionStamp = `${st.size}:${Math.trunc(st.mtimeMs)}:${walStamp}`;
+    } catch {
+      return 0;
+    }
     if (
       this.cachedUnindexed &&
       this.cachedUnindexed.path === collectionDbPath &&
       this.cachedUnindexed.version === version &&
-      now - this.cachedUnindexed.checkedAt < 15_000
+      (this.cachedUnindexed.collectionStamp === collectionStamp || now - this.cachedUnindexed.checkedAt < 120_000)
     ) {
       return this.cachedUnindexed.count;
     }
-    if (!existsSync(collectionDbPath)) return 0;
     try {
+      const nfc = (s: string): string => (/[^\x00-\x7f]/u.test(s) ? s.normalize('NFC') : s);
       const existingSrc = new Set<string>();
       const existingTid = new Set<string>();
       const existingAid = new Set<string>();
       const existingNonCueRel = new Set<string>();
       const existingCueKeys = new Set<string>();
       const makeCueKey = (rel: string, sf: number, ef: number | null | undefined, tb: number) =>
-        `${rel.normalize('NFC')}\0${sf}\0${ef ?? ''}\0${Math.round(tb)}`;
+        `${nfc(rel)}\0${sf}\0${ef ?? ''}\0${Math.round(tb)}`;
       if (b) {
         const acDb = this.ensureDb(b);
         const rows = acDb
@@ -883,7 +897,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
           if (r.asset_id && r.is_cue_segment === 0) existingAid.add(r.asset_id);
           if (r.relative_path) {
             if (r.is_cue_segment === 0) {
-              existingNonCueRel.add(r.relative_path.normalize('NFC'));
+              existingNonCueRel.add(nfc(r.relative_path));
             } else if (
               r.is_cue_segment === 1
               && typeof r.cue_start_frame === 'number'
@@ -909,7 +923,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
           if (existingSrc.has(r.tid) || existingSrc.has(`local:${r.tid}`) || existingTid.has(r.tid)) continue;
           if (r.seg == null) {
             if (existingAid.has(r.aid)) continue;
-            if (r.rel && existingNonCueRel.has(r.rel.normalize('NFC'))) continue;
+            if (r.rel && existingNonCueRel.has(nfc(r.rel))) continue;
           } else if (r.rel && existingCueKeys.size > 0 && typeof r.seg === 'string') {
             try {
               const segObj = JSON.parse(r.seg) as { startFrame?: number; endFrameExclusive?: number; endFrame?: number; timebaseHz?: number };
@@ -932,7 +946,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
       } finally {
         colDb.close();
       }
-      this.cachedUnindexed = { path: collectionDbPath, version, count: pending, checkedAt: now };
+      this.cachedUnindexed = { path: collectionDbPath, version, collectionStamp, count: pending, checkedAt: now };
       return pending;
     } catch {
       return 0;

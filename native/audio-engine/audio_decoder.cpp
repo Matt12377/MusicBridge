@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <spawn.h>
 #include <sstream>
 #include <sys/socket.h>
@@ -144,17 +145,132 @@ double besselI0(double x) noexcept {
   return sum;
 }
 
-bool readExactPipe(int fd, uint8_t* dst, size_t bytes, const std::atomic<bool>& cancelled) {
+// 使用 poll() 联合监听管道读端与取消自管道，避免跨线程关闭正在 read() 的 FD
+size_t readPipeCancellable(int fd, int cancelReadFd, uint8_t* dst, size_t bytes,
+                           const std::atomic<bool>& cancelled) noexcept {
+  if (fd < 0 || !dst || bytes == 0) return 0;
   size_t got = 0;
   while (got < bytes) {
-    if (cancelled.load(std::memory_order_acquire)) return false;
-    const ssize_t n = ::read(fd, dst + got, bytes - got);
-    if (n > 0) got += static_cast<size_t>(n);
-    else if (n == 0) return false;
-    else if (errno == EINTR) continue;
-    else return false;
+    if (cancelled.load(std::memory_order_acquire)) break;
+    struct pollfd pfds[2]{};
+    pfds[0].fd = fd;
+    pfds[0].events = POLLIN;
+    nfds_t nfds = 1;
+    if (cancelReadFd >= 0) {
+      pfds[1].fd = cancelReadFd;
+      pfds[1].events = POLLIN;
+      nfds = 2;
+    }
+    const int rc = ::poll(pfds, nfds, -1);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (cancelled.load(std::memory_order_acquire)) break;
+    if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) break;
+    if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+      const ssize_t n = ::read(fd, dst + got, bytes - got);
+      if (n > 0) {
+        got += static_cast<size_t>(n);
+      } else if (n == 0) {
+        break;
+      } else if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+        continue;
+      } else {
+        break;
+      }
+    }
   }
-  return true;
+  return got;
+}
+
+bool readExactPipe(int fd, int cancelReadFd, uint8_t* dst, size_t bytes,
+                   const std::atomic<bool>& cancelled) noexcept {
+  return readPipeCancellable(fd, cancelReadFd, dst, bytes, cancelled) == bytes;
+}
+
+// 解析本地源文件的真实无损属性与采样位深（避免对有损/未知格式硬编码 24-bit lossless）
+void inspectFfmpegSourceMetadata(const std::string& filePath, bool& isLosslessOut,
+                                 uint32_t& bitsOut, std::string& labelOut) {
+  isLosslessOut = false;
+  bitsOut = 0;
+  labelOut = "FFmpeg PCM";
+  const std::string lower = toLower(filePath);
+
+  if (lower.ends_with(".ape")) {
+    isLosslessOut = true;
+    labelOut = "APE (Memory Pipe)";
+    LocalFileReader lr;
+    std::string err;
+    if (lr.open(filePath, err)) {
+      uint8_t hdr[128]{};
+      const int64_t n = lr.readAt(0, hdr, sizeof(hdr));
+      if (n >= 32 && std::memcmp(hdr, "MAC ", 4) == 0) {
+        const uint16_t ver = u16LE(hdr + 4);
+        if (ver >= 3980 && n >= 12) {
+          const uint32_t descBytes = u32LE(hdr + 8);
+          if (descBytes >= 52 && descBytes <= 4096) {
+            uint8_t apeHdr[24]{};
+            if (lr.readAt(static_cast<int64_t>(descBytes), apeHdr, sizeof(apeHdr)) >= 20) {
+              const uint16_t bps = u16LE(apeHdr + 18);
+              if (bps == 8 || bps == 16 || bps == 24 || bps == 32) bitsOut = bps;
+            }
+          }
+        } else if (ver < 3980) {
+          const uint16_t flags = u16LE(hdr + 8);
+          if (flags & 0x0001U) bitsOut = 8;
+          else if (flags & 0x0008U) bitsOut = 24;
+          else bitsOut = 16;
+        }
+      }
+    }
+  } else if (lower.ends_with(".wv")) {
+    isLosslessOut = true;
+    labelOut = "WavPack (Memory Pipe)";
+    LocalFileReader lr;
+    std::string err;
+    if (lr.open(filePath, err)) {
+      uint8_t hdr[32]{};
+      if (lr.readAt(0, hdr, sizeof(hdr)) >= 32 && std::memcmp(hdr, "wvpk", 4) == 0) {
+        const uint32_t flags = u32LE(hdr + 24);
+        bitsOut = ((flags & 0x03U) + 1U) * 8U;
+        if ((flags & 0x08U) != 0U) {
+          // WavPack 混合有损模式（无 .wvc 校验时保守视为非无损）
+          isLosslessOut = false;
+        }
+      }
+    }
+  } else if (lower.ends_with(".flac")) {
+    isLosslessOut = true;
+    labelOut = "FLAC (Memory Pipe)";
+    LocalFileReader lr;
+    std::string err;
+    if (lr.open(filePath, err)) {
+      bitsOut = AudioDecoder::parseFlacStreamInfoBitsPerSample(lr);
+    }
+  } else if (lower.ends_with(".wav")) {
+    isLosslessOut = true;
+    labelOut = "WAV (Memory Pipe)";
+  } else if (lower.ends_with(".aif") || lower.ends_with(".aiff")) {
+    isLosslessOut = true;
+    labelOut = "AIFF (Memory Pipe)";
+  } else if (lower.ends_with(".ogg") || lower.ends_with(".oga")) {
+    isLosslessOut = false;
+    bitsOut = 0;
+    labelOut = "Ogg Vorbis (Memory Pipe)";
+  } else if (lower.ends_with(".opus")) {
+    isLosslessOut = false;
+    bitsOut = 0;
+    labelOut = "Opus (Memory Pipe)";
+  } else if (lower.ends_with(".mp3")) {
+    isLosslessOut = false;
+    bitsOut = 0;
+    labelOut = "MP3 (Memory Pipe)";
+  } else if (lower.ends_with(".aac") || lower.ends_with(".m4a")) {
+    isLosslessOut = false;
+    bitsOut = 0;
+    labelOut = "AAC (Memory Pipe)";
+  }
 }
 
 } // namespace
@@ -605,8 +721,82 @@ int64_t LocalFileReader::readAt(int64_t offset, uint8_t* dst, size_t maxBytes) {
 
 // --- AudioDecoder ---
 
-AudioDecoder::AudioDecoder() = default;
-AudioDecoder::~AudioDecoder() { close(); }
+AudioDecoder::AudioDecoder() {
+  int fds[2]{-1, -1};
+  if (::pipe(fds) == 0) {
+    for (int fd : fds) {
+      const int fl = ::fcntl(fd, F_GETFL, 0);
+      if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+      ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    cancelPipeReadFd_ = fds[0];
+    cancelPipeWriteFd_ = fds[1];
+  }
+}
+
+AudioDecoder::~AudioDecoder() {
+  close();
+  if (cancelPipeReadFd_ >= 0) {
+    ::close(cancelPipeReadFd_);
+    cancelPipeReadFd_ = -1;
+  }
+  if (cancelPipeWriteFd_ >= 0) {
+    ::close(cancelPipeWriteFd_);
+    cancelPipeWriteFd_ = -1;
+  }
+}
+
+uint32_t AudioDecoder::bitsPerSampleFromAlacFlags(uint32_t formatFlags) noexcept {
+  switch (formatFlags) {
+    case kAppleLosslessFormatFlag_16BitSourceData: return 16;
+    case kAppleLosslessFormatFlag_20BitSourceData: return 20;
+    case kAppleLosslessFormatFlag_24BitSourceData: return 24;
+    case kAppleLosslessFormatFlag_32BitSourceData: return 32;
+    default: return 0;
+  }
+}
+
+uint32_t AudioDecoder::parseFlacStreamInfoBitsPerSample(RandomAccessReader& reader) noexcept {
+  const int64_t totalSize = reader.size();
+  int64_t offset = 0;
+
+  // 跳过可能位于 FLAC 头部之前的 ID3v2 标签（最多 4 层，防止畸形文件死循环）
+  for (int guard = 0; guard < 4 && offset + 10 <= totalSize; ++guard) {
+    uint8_t id3[10]{};
+    if (reader.readAt(offset, id3, sizeof(id3)) < 10) return 0;
+    if (std::memcmp(id3, "ID3", 3) != 0) break;
+    const uint32_t tagSize = (static_cast<uint32_t>(id3[6] & 0x7FU) << 21) |
+                             (static_cast<uint32_t>(id3[7] & 0x7FU) << 14) |
+                             (static_cast<uint32_t>(id3[8] & 0x7FU) << 7) |
+                             static_cast<uint32_t>(id3[9] & 0x7FU);
+    const int64_t footer = (id3[5] & 0x10U) ? 10 : 0;
+    const int64_t nextOffset = offset + 10 + static_cast<int64_t>(tagSize) + footer;
+    if (nextOffset <= offset || nextOffset > totalSize) return 0;
+    offset = nextOffset;
+  }
+
+  // 读取 "fLaC"(4) + STREAMINFO 块头(4) + STREAMINFO 内容(34) = 42 字节
+  uint8_t buf[42]{};
+  if (offset + 42 > totalSize || reader.readAt(offset, buf, sizeof(buf)) < 42) return 0;
+  if (std::memcmp(buf, "fLaC", 4) != 0) return 0;
+  const uint8_t blockType = buf[4] & 0x7FU;
+  const uint32_t blockLen = (static_cast<uint32_t>(buf[5]) << 16) |
+                            (static_cast<uint32_t>(buf[6]) << 8) |
+                            static_cast<uint32_t>(buf[7]);
+  if (blockType != 0 || blockLen < 34) return 0;
+
+  // STREAMINFO 起始于 buf + 8：位深-1 位于 si[12] 最低 1 位与 si[13] 高 4 位
+  const uint8_t* si = buf + 8;
+  const uint32_t bps = ((static_cast<uint32_t>(si[12] & 0x01U) << 4) |
+                        static_cast<uint32_t>(si[13] >> 4)) + 1U;
+  return (bps >= 4U && bps <= 32U) ? bps : 0U;
+}
+
+void AudioDecoder::drainCancelPipe() noexcept {
+  if (cancelPipeReadFd_ < 0) return;
+  uint8_t sink[64];
+  while (::read(cancelPipeReadFd_, sink, sizeof(sink)) > 0) {}
+}
 
 std::vector<double> AudioDecoder::buildKaiserLowpass(size_t taps, double normalizedCutoff, double beta) {
   std::vector<double> h(taps, 0.0);
@@ -629,17 +819,25 @@ std::vector<double> AudioDecoder::buildKaiserLowpass(size_t taps, double normali
 }
 
 void AudioDecoder::closeFfmpegPipe() {
-  ffmpegCancelled_.store(true, std::memory_order_release);
-  if (ffmpegPipeFd_ >= 0) {
-    ::close(ffmpegPipeFd_);
-    ffmpegPipeFd_ = -1;
+  pid_t pid = -1;
+  {
+    std::lock_guard<std::mutex> lock(ffmpegProcMutex_);
+    pid = ffmpegPid_.exchange(-1, std::memory_order_acq_rel);
+    if (pid > 0) {
+      ::kill(pid, SIGKILL);
+    }
   }
-  if (ffmpegPid_ > 0) {
-    ::kill(ffmpegPid_, SIGKILL);
+  // 仅由持有端通过原子 exchange(-1) 关闭 ffmpegPipeFd_，杜绝 double-close 与关闭在读 FD 竞态
+  const int fd = ffmpegPipeFd_.exchange(-1, std::memory_order_acq_rel);
+  if (fd >= 0) {
+    ::close(fd);
+  }
+  if (pid > 0) {
     int status = 0;
-    ::waitpid(ffmpegPid_, &status, 0);
-    ffmpegPid_ = -1;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
   }
+  ffmpegOpenedAtMs_ = 0;
+  ffmpegHasReadData_ = false;
 }
 
 void AudioDecoder::close() {
@@ -668,8 +866,20 @@ void AudioDecoder::close() {
 }
 
 void AudioDecoder::cancel() {
-  ffmpegCancelled_.store(true, std::memory_order_release);
-  if (ffmpegPipeFd_ >= 0) ::close(ffmpegPipeFd_);
+  {
+    std::lock_guard<std::mutex> lock(ffmpegProcMutex_);
+    ffmpegCancelled_.store(true, std::memory_order_release);
+    // 通过取消自管道立即唤醒阻塞在 poll() 的读线程，并对子进程发送 SIGKILL，绝不在此处 close(ffmpegPipeFd_)
+    if (cancelPipeWriteFd_ >= 0) {
+      const uint8_t wake = 1;
+      const ssize_t ignored = ::write(cancelPipeWriteFd_, &wake, 1);
+      (void)ignored;
+    }
+    const pid_t pid = ffmpegPid_.load(std::memory_order_acquire);
+    if (pid > 0) {
+      ::kill(pid, SIGKILL);
+    }
+  }
   std::lock_guard<std::mutex> lock(readerMutex_);
   if (reader_) reader_->cancel();
 }
@@ -693,11 +903,14 @@ SInt64 AudioDecoder::afGetSizeProc(void* clientData) {
 
 bool AudioDecoder::openFfmpegPipe(const std::string& filePath, const std::string& ffmpegPath, uint64_t startMs, std::string& error) {
   closeFfmpegPipe();
+  if (ffmpegCancelled_.load(std::memory_order_acquire)) {
+    error = "FFmpeg 解码已取消";
+    return false;
+  }
   if (filePath.empty() || ffmpegPath.empty()) {
     error = "缺少本地文件路径或 FFmpeg 解码器路径";
     return false;
   }
-  ffmpegCancelled_.store(false, std::memory_order_release);
   ffmpegPath_ = ffmpegPath;
   ffmpegFilePath_ = filePath;
 
@@ -778,12 +991,30 @@ bool AudioDecoder::openFfmpegPipe(const std::string& filePath, const std::string
     error = "启动 FFmpeg 内存管道解码器失败";
     return false;
   }
-  ffmpegPipeFd_ = pipeFds[0];
-  ffmpegPid_ = pid;
+  // 将管道读端设为非阻塞 + CLOEXEC，配合 poll() 实现零竞态可中断读取
+  {
+    const int fl = ::fcntl(pipeFds[0], F_GETFL, 0);
+    if (fl >= 0) ::fcntl(pipeFds[0], F_SETFL, fl | O_NONBLOCK);
+    ::fcntl(pipeFds[0], F_SETFD, FD_CLOEXEC);
+  }
+  {
+    std::lock_guard<std::mutex> lock(ffmpegProcMutex_);
+    if (ffmpegCancelled_.load(std::memory_order_acquire)) {
+      ::kill(pid, SIGKILL);
+      ::close(pipeFds[0]);
+      int st = 0;
+      while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+      error = "FFmpeg 解码已取消";
+      return false;
+    }
+    ffmpegPipeFd_.store(pipeFds[0], std::memory_order_release);
+    ffmpegPid_.store(pid, std::memory_order_release);
+  }
 
+  const int pipeFd = ffmpegPipeFd_.load(std::memory_order_acquire);
   // Parse streamed RIFF/WAVE header until "data" chunk to extract exact native sample rate!
   uint8_t riff[12]{};
-  if (!readExactPipe(ffmpegPipeFd_, riff, 12, ffmpegCancelled_) ||
+  if (!readExactPipe(pipeFd, cancelPipeReadFd_, riff, 12, ffmpegCancelled_) ||
       std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) {
     closeFfmpegPipe();
     error = "FFmpeg 管道输出不是有效的 WAV PCM 流";
@@ -795,7 +1026,7 @@ bool AudioDecoder::openFfmpegPipe(const std::string& filePath, const std::string
   bool foundData = false;
   for (int guard = 0; guard < 16; ++guard) {
     uint8_t chHdr[8]{};
-    if (!readExactPipe(ffmpegPipeFd_, chHdr, 8, ffmpegCancelled_)) break;
+    if (!readExactPipe(pipeFd, cancelPipeReadFd_, chHdr, 8, ffmpegCancelled_)) break;
     const uint32_t sz = u32LE(chHdr + 4);
     if (std::memcmp(chHdr, "data", 4) == 0) {
       foundData = true;
@@ -803,7 +1034,7 @@ bool AudioDecoder::openFfmpegPipe(const std::string& filePath, const std::string
     }
     if (sz > 65536) break;
     std::vector<uint8_t> chunk(sz + (sz & 1U));
-    if (!chunk.empty() && !readExactPipe(ffmpegPipeFd_, chunk.data(), chunk.size(), ffmpegCancelled_)) break;
+    if (!chunk.empty() && !readExactPipe(pipeFd, cancelPipeReadFd_, chunk.data(), chunk.size(), ffmpegCancelled_)) break;
     if (std::memcmp(chHdr, "fmt ", 4) == 0 && sz >= 16) {
       channels = u16LE(chunk.data() + 2);
       sampleRate = std::clamp(u32LE(chunk.data() + 4), 8000U, 768000U);
@@ -815,24 +1046,37 @@ bool AudioDecoder::openFfmpegPipe(const std::string& filePath, const std::string
     return false;
   }
 
+  bool srcLossless = false;
+  uint32_t srcBits = 0;
+  std::string srcLabel;
+  inspectFfmpegSourceMetadata(filePath, srcLossless, srcBits, srcLabel);
+
   info_.kind = AudioSourceKind::FfmpegPipe;
   info_.isDsd = false;
-  info_.isLossless = true;
+  info_.isLossless = srcLossless;
   info_.channels = channels;
   info_.sourceSampleRateHz = sampleRate;
   info_.pcmSampleRateHz = sampleRate;
   info_.dopSampleRateHz = 0;
-  info_.sourceBitsPerSample = 24;
-  info_.formatLabel = toLower(filePath).ends_with(".ape") ? "APE (Memory Pipe)" : "FFmpeg PCM";
+  info_.sourceBitsPerSample = srcBits;
+  info_.formatLabel = std::move(srcLabel);
   currentPcmFrame_ = (startMs * static_cast<uint64_t>(sampleRate)) / 1000ULL;
+  ffmpegOpenedAtMs_ = startMs;
+  ffmpegHasReadData_ = false;
   return true;
 }
 
 bool AudioDecoder::openLoopbackUrl(const std::string& url, const std::string& formatHint, std::string& error,
-                                   const std::string& localFilePath, const std::string& ffmpegPath) {
+                                   const std::string& localFilePath, const std::string& ffmpegPath,
+                                   uint64_t initialStartMs) {
   close();
+  {
+    std::lock_guard<std::mutex> lock(ffmpegProcMutex_);
+    ffmpegCancelled_.store(false, std::memory_order_release);
+    drainCancelPipe();
+  }
   if (!localFilePath.empty() && !ffmpegPath.empty() && needsFfmpegFallback(formatHint, localFilePath)) {
-    return openFfmpegPipe(localFilePath, ffmpegPath, 0, error);
+    return openFfmpegPipe(localFilePath, ffmpegPath, initialStartMs, error);
   }
   auto http = std::make_unique<LoopbackHttpReader>();
   std::string contentType;
@@ -840,23 +1084,29 @@ bool AudioDecoder::openLoopbackUrl(const std::string& url, const std::string& fo
   const std::string mergedHint = formatHint.empty() ? contentType : formatHint;
   if (openFromReader(std::move(http), mergedHint, error)) return true;
   if (!localFilePath.empty() && !ffmpegPath.empty()) {
-    return openFfmpegPipe(localFilePath, ffmpegPath, 0, error);
+    return openFfmpegPipe(localFilePath, ffmpegPath, initialStartMs, error);
   }
   return false;
 }
 
-bool AudioDecoder::openLocalFile(const std::string& filePath, std::string& error, const std::string& ffmpegPath) {
+bool AudioDecoder::openLocalFile(const std::string& filePath, std::string& error, const std::string& ffmpegPath,
+                                 uint64_t initialStartMs) {
   close();
+  {
+    std::lock_guard<std::mutex> lock(ffmpegProcMutex_);
+    ffmpegCancelled_.store(false, std::memory_order_release);
+    drainCancelPipe();
+  }
   const size_t dot = filePath.rfind('.');
   const std::string ext = (dot != std::string::npos) ? filePath.substr(dot + 1) : "";
   if (!ffmpegPath.empty() && needsFfmpegFallback(ext, filePath)) {
-    return openFfmpegPipe(filePath, ffmpegPath, 0, error);
+    return openFfmpegPipe(filePath, ffmpegPath, initialStartMs, error);
   }
   auto local = std::make_unique<LocalFileReader>();
   if (!local->open(filePath, error)) return false;
   if (openFromReader(std::move(local), ext, error)) return true;
   if (!ffmpegPath.empty()) {
-    return openFfmpegPipe(filePath, ffmpegPath, 0, error);
+    return openFfmpegPipe(filePath, ffmpegPath, initialStartMs, error);
   }
   return false;
 }
@@ -896,7 +1146,10 @@ void AudioDecoder::setSegmentBounds(uint64_t startMs, uint64_t endMs) {
     endDsdBitOffset_ = 0;
   }
   if (segmentStartMs_ > 0) {
-    seekMs(0);
+    // 若 FFmpeg 管道已在打开时直接定位到 segmentStartMs_ 且尚未消费帧，避免二次重复启动 FFmpeg
+    if (!(info_.kind == AudioSourceKind::FfmpegPipe && !ffmpegHasReadData_ && ffmpegOpenedAtMs_ == segmentStartMs_)) {
+      seekMs(0);
+    }
   }
 }
 
@@ -1130,13 +1383,28 @@ bool AudioDecoder::openAudioToolbox(const std::string& formatHint, std::string& 
     }
   }
 
+  uint32_t detectedBits = srcFmt.mBitsPerChannel;
+  if (detectedBits == 0) {
+    if (srcFmt.mFormatID == kAudioFormatAppleLossless) {
+      detectedBits = bitsPerSampleFromAlacFlags(srcFmt.mFormatFlags);
+    } else if (srcFmt.mFormatID == kAudioFormatFLAC) {
+      // AudioToolbox 对 FLAC 常将 mBitsPerChannel 置 0，直接从 STREAMINFO 解析精确位深
+      if (reader_) {
+        detectedBits = parseFlacStreamInfoBitsPerSample(*reader_);
+      }
+      if (detectedBits == 0) {
+        detectedBits = bitsPerSampleFromAlacFlags(srcFmt.mFormatFlags);
+      }
+    }
+  }
+
   info_.kind = AudioSourceKind::PcmContainer;
   info_.isDsd = false;
   info_.sourceSampleRateHz = sampleRate;
   info_.pcmSampleRateHz = sampleRate;
   info_.dopSampleRateHz = 0;
   info_.channels = srcChannels;
-  info_.sourceBitsPerSample = srcFmt.mBitsPerChannel > 0 ? srcFmt.mBitsPerChannel : 16;
+  info_.sourceBitsPerSample = detectedBits > 0 ? detectedBits : 16;
   info_.isLossless = (srcFmt.mFormatID == kAudioFormatFLAC || srcFmt.mFormatID == kAudioFormatAppleLossless ||
                       srcFmt.mFormatID == kAudioFormatLinearPCM);
   info_.totalPcmFrames = totalFrames > 0 ? static_cast<uint64_t>(totalFrames) : 0;
@@ -1207,7 +1475,8 @@ size_t AudioDecoder::readDoubleFrames(double* left, double* right, size_t maxFra
   if (maxFrames == 0) return 0;
 
   if (info_.kind == AudioSourceKind::FfmpegPipe) {
-    if (ffmpegPipeFd_ < 0) return 0;
+    const int pipeFd = ffmpegPipeFd_.load(std::memory_order_acquire);
+    if (pipeFd < 0) return 0;
     size_t wantFrames = maxFrames;
     if (endPcmFrame_ > 0) {
       if (currentPcmFrame_ >= endPcmFrame_) return 0;
@@ -1215,16 +1484,8 @@ size_t AudioDecoder::readDoubleFrames(double* left, double* right, size_t maxFra
     }
     if (interleavedScratch_.size() < wantFrames * 2) interleavedScratch_.resize(wantFrames * 2);
     const size_t reqBytes = wantFrames * 8;
-    size_t gotBytes = 0;
     auto* dstBytes = reinterpret_cast<uint8_t*>(interleavedScratch_.data());
-    while (gotBytes < reqBytes) {
-      if (ffmpegCancelled_.load(std::memory_order_acquire)) break;
-      const ssize_t n = ::read(ffmpegPipeFd_, dstBytes + gotBytes, reqBytes - gotBytes);
-      if (n > 0) gotBytes += static_cast<size_t>(n);
-      else if (n == 0) break;
-      else if (errno == EINTR) continue;
-      else break;
-    }
+    const size_t gotBytes = readPipeCancellable(pipeFd, cancelPipeReadFd_, dstBytes, reqBytes, ffmpegCancelled_);
     const size_t frames = gotBytes / 8;
     constexpr double kInvInt32 = 1.0 / 2147483648.0;
     for (size_t i = 0; i < frames; ++i) {
@@ -1235,6 +1496,7 @@ size_t AudioDecoder::readDoubleFrames(double* left, double* right, size_t maxFra
       right[i] = static_cast<double>(r) * kInvInt32;
     }
     currentPcmFrame_ += frames;
+    if (frames > 0) ffmpegHasReadData_ = true;
     return frames;
   }
 
@@ -1355,6 +1617,7 @@ bool AudioDecoder::seekMs(uint64_t relativePositionMs) {
   const uint64_t clampedAbsMs = (segmentEndMs_ > 0) ? std::min(absMs, segmentEndMs_) : absMs;
 
   if (info_.kind == AudioSourceKind::FfmpegPipe) {
+    if (ffmpegCancelled_.load(std::memory_order_acquire)) return false;
     std::string err;
     return openFfmpegPipe(ffmpegFilePath_, ffmpegPath_, clampedAbsMs, err);
   }

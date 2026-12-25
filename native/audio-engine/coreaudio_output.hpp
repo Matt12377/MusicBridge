@@ -67,7 +67,7 @@ class CoreAudioOutput {
   CoreAudioOutput& operator=(const CoreAudioOutput&) = delete;
 
   bool open(const CoreAudioOpenRequest& req, CoreAudioOpenFacts& facts, std::string& error);
-  bool matchesOpenFormat(const CoreAudioOpenRequest& req) const noexcept;
+  bool matchesOpenFormat(const CoreAudioOpenRequest& req) const;
   void close();
 
   bool start();
@@ -80,6 +80,8 @@ class CoreAudioOutput {
   size_t writableFrames() const noexcept;
   size_t bufferedFrames() const noexcept;
   size_t targetPrefillFrames() const noexcept;
+  // 按时长计算的起播预填充帧数（覆盖 44.1 kHz ~ 768 kHz 与 DoP，避免高采样率起播欠载）
+  size_t startupPrefillFrames() const noexcept;
   uint64_t framesPlayed() const noexcept { return playedFrames_.load(std::memory_order_acquire); }
   bool isOpen() const noexcept { return ioProcId_ != nullptr; }
   bool hasHardwareError() const noexcept { return hardwareFault_.load(std::memory_order_acquire); }
@@ -103,7 +105,7 @@ class CoreAudioOutput {
   bool negotiateIntegerFormat(AudioStreamID stream, uint32_t sampleRate, bool exclusiveMode, bool preferInteger,
                               bool requireIntegerForDop, HalWireFormat& wireFormat, uint32_t& bits);
 
-  static constexpr size_t kRingCapacityFrames = 65536; // power of 2
+  static constexpr size_t kRingCapacityFrames = 131072; // 2^17（768 kHz 下提供 ~170 ms 环形缓冲）
   static constexpr size_t kRingMask = kRingCapacityFrames - 1;
 
   AudioObjectID deviceId_ = kAudioObjectUnknown;
@@ -115,6 +117,7 @@ class CoreAudioOutput {
   bool hasSavedPhysicalFormat_ = false;
   AudioStreamBasicDescription savedPhysicalFormat_{};
   std::string openedDeviceUid_;
+  std::string resolvedDeviceUid_; // 实际打开设备的物理 UID（确保 "default" 跟随系统默认设备切换）
   CoreAudioOpenRequest openedReq_{};
   CoreAudioOpenFacts facts_;
   uint32_t frameBytes_ = 8;

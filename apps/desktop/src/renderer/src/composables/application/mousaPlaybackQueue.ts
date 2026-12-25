@@ -11,7 +11,7 @@ import { isLocalPlayTarget } from '@music-bridge/contracts'
 import type { PlaybackDispatchReceipt } from './usePlaybackSession.js'
 
 export interface MousaPlayContext {
-  origin: 'daily35' | 'heart-playlist' | 'library' | 'search'
+  origin: 'daily35' | 'heartbeat' | 'heart-playlist' | 'library' | 'search'
   issueId?: string
   slotIndex?: number
   canonicalRecordingId?: string
@@ -35,6 +35,7 @@ export interface MousaPlaybackQueueDeps {
   playLocalLibrarySelection: (req: LocalPlayRequest) => Promise<LocalPlayAccepted | LocalSourceUnsupported>
   playNeteaseTrack: (track: TrackSummary) => Promise<PlaybackDispatchReceipt>
   appendNeteaseTrackSilent: (track: TrackSummary) => Promise<PlaybackDispatchReceipt>
+  insertNeteaseTrackNextSilent?: (track: TrackSummary) => Promise<PlaybackDispatchReceipt>
   beginPlaybackSession: (input: MousaQueueFeedback) => void
   rememberAppendedEntry?: (input: MousaQueueFeedback) => void
   isStillCurrent?: () => boolean
@@ -99,7 +100,7 @@ function makeRequestId(custom?: () => string): string {
  */
 export async function dispatchMousaRecordingAction(
   recording: MousaRecordingSummary,
-  action: 'PLAY_NOW' | 'APPEND_MB_QUEUE',
+  action: 'PLAY_NOW' | 'APPEND_MB_QUEUE' | 'PLAY_NEXT_MB_QUEUE',
   context: MousaPlayContext,
   deps: MousaPlaybackQueueDeps,
   cachedTarget?: { resolved: true; value: unknown },
@@ -131,7 +132,9 @@ export async function dispatchMousaRecordingAction(
   if (deps.isStillCurrent?.() === false) return superseded
 
   let lastUnsupportedReason: LocalSourceUnsupported['reason'] | undefined
-  const shouldUseLocalFirst = Boolean(preferredLocalSource && (isNativeAudioTarget || !neteaseTrack))
+  // 本地优先：只要录音存在本地直放无损原件，无论 USB DAC、UPnP 还是 Roon 目标均优先直放本地无损，
+  // 仅在本地确无直放原件或目标明确不支持时才回退网易云在线源。
+  const shouldUseLocalFirst = Boolean(directLocalSource || (cueLocalSource && isNativeAudioTarget))
   if (shouldUseLocalFirst && preferredLocalSource) {
     if (!validLocalTarget) {
       if (!neteaseTrack) {
@@ -216,7 +219,9 @@ export async function dispatchMousaRecordingAction(
     // Audit D09: Inspect explicit tri-state receipt BEFORE registering session or marking success!
     const receipt = action === 'PLAY_NOW'
       ? await deps.playNeteaseTrack(neteaseTrack)
-      : await deps.appendNeteaseTrackSilent(neteaseTrack)
+      : action === 'PLAY_NEXT_MB_QUEUE' && deps.insertNeteaseTrackNextSilent
+        ? await deps.insertNeteaseTrackNextSilent(neteaseTrack)
+        : await deps.appendNeteaseTrackSilent(neteaseTrack)
     if (receipt?.status === 'accepted') {
       rememberAccepted(neteaseTrack.id)
       return { status: 'accepted', accepted: true, mode: 'netease' }
@@ -264,7 +269,7 @@ export async function dispatchMousaRecordingAction(
  */
 export async function playAllMousaRecordingsOrchestrated(
   recordings: readonly MousaRecordingSummary[],
-  origin: 'daily35' | 'heart-playlist' | 'library' | 'search',
+  origin: 'daily35' | 'heartbeat' | 'heart-playlist' | 'library' | 'search',
   shuffle: boolean,
   deps: MousaPlaybackQueueDeps,
   options?: {

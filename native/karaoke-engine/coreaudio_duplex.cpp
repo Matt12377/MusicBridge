@@ -175,7 +175,96 @@ double linearToDbfs(double amp) noexcept {
   return 20.0 * std::log10(amp);
 }
 
+AudioStreamBasicDescription makeFloat32VirtualFormat(const AudioStreamBasicDescription& base,
+                                                     bool nonInterleaved) noexcept {
+  AudioStreamBasicDescription f{};
+  f.mSampleRate = base.mSampleRate;
+  f.mFormatID = kAudioFormatLinearPCM;
+  f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked |
+                   (nonInterleaved ? kAudioFormatFlagIsNonInterleaved : 0U);
+  f.mBitsPerChannel = 32;
+  f.mChannelsPerFrame = std::max<UInt32>(1U, base.mChannelsPerFrame);
+  f.mFramesPerPacket = 1;
+  f.mBytesPerFrame = nonInterleaved ? 4U : (4U * f.mChannelsPerFrame);
+  f.mBytesPerPacket = f.mBytesPerFrame;
+  return f;
+}
+
+// 启动 IOProc 前校验/切换目标方向音频流虚拟格式为 32-bit Float，防止整型 PCM 按 float* 误读
+bool ensureScopeStreamsFloat32(AudioObjectID deviceId,
+                               AudioObjectPropertyScope scope,
+                               const char* directionLabel,
+                               std::string& error) {
+  AudioObjectPropertyAddress streamsAddr{
+      kAudioDevicePropertyStreams,
+      scope,
+      kAudioObjectPropertyElementMain,
+  };
+  UInt32 sz = 0;
+  if (AudioObjectGetPropertyDataSize(deviceId, &streamsAddr, 0, nullptr, &sz) != noErr ||
+      sz < sizeof(AudioStreamID)) {
+    error = std::string("设备没有可用的 CoreAudio ") + directionLabel + "流";
+    return false;
+  }
+  std::vector<AudioStreamID> streams(sz / sizeof(AudioStreamID));
+  if (AudioObjectGetPropertyData(deviceId, &streamsAddr, 0, nullptr, &sz, streams.data()) != noErr ||
+      streams.empty()) {
+    error = std::string("读取设备 CoreAudio ") + directionLabel + "流列表失败";
+    return false;
+  }
+
+  AudioObjectPropertyAddress virtAddr{
+      kAudioStreamPropertyVirtualFormat,
+      kAudioObjectPropertyScopeGlobal,
+      kAudioObjectPropertyElementMain,
+  };
+  for (AudioStreamID stream : streams) {
+    AudioStreamBasicDescription virt{};
+    UInt32 vSize = sizeof(virt);
+    if (AudioObjectGetPropertyData(stream, &virtAddr, 0, nullptr, &vSize, &virt) != noErr) {
+      error = std::string("无法读取") + directionLabel + "音频流虚拟格式（VirtualFormat）";
+      return false;
+    }
+    if (isNativeFloat32StreamFormat(virt)) continue;
+
+    bool switched = false;
+    const bool origNonInterleaved = (virt.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    const std::array<bool, 2> layouts = {origNonInterleaved, !origNonInterleaved};
+    for (bool nonInterleaved : layouts) {
+      AudioStreamBasicDescription desired = makeFloat32VirtualFormat(virt, nonInterleaved);
+      if (AudioObjectSetPropertyData(stream, &virtAddr, 0, nullptr, sizeof(desired), &desired) == noErr) {
+        for (int attempt = 0; attempt < 8; ++attempt) {
+          AudioStreamBasicDescription check{};
+          UInt32 cSize = sizeof(check);
+          if (AudioObjectGetPropertyData(stream, &virtAddr, 0, nullptr, &cSize, &check) == noErr &&
+              isNativeFloat32StreamFormat(check)) {
+            switched = true;
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (switched) break;
+      }
+    }
+    if (!switched) {
+      error = std::string(directionLabel) + "音频流虚拟格式不是 32-bit Float 且无法切换，已拒绝启动以避免 PCM 误解析";
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
+
+bool isNativeFloat32StreamFormat(const AudioStreamBasicDescription& fmt) noexcept {
+  if (fmt.mFormatID != kAudioFormatLinearPCM) return false;
+  if ((fmt.mFormatFlags & kAudioFormatFlagIsFloat) == 0) return false;
+  if ((fmt.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0) return false;
+  if (fmt.mBitsPerChannel != 32 || fmt.mChannelsPerFrame == 0) return false;
+  const bool nonInterleaved = (fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+  const uint32_t expectedBytesPerFrame = nonInterleaved ? 4U : (4U * fmt.mChannelsPerFrame);
+  return fmt.mBytesPerFrame == expectedBytesPerFrame;
+}
 
 std::vector<AudioDeviceDescriptor> enumerateCoreAudioDevices() {
   std::vector<AudioDeviceDescriptor> out;
@@ -302,9 +391,10 @@ bool KaraokeDuplexSession::load(const SessionConfig& cfg, std::string& error) {
     }
   }
 
-  vocalAudition_ = PcmBuffer{};
-  vocalAuditionPtr_.store(nullptr, std::memory_order_release);
-  vocalAuditionFrames_.store(0, std::memory_order_release);
+  {
+    std::string clearErr;
+    (void)swapVocalAuditionBuffer(PcmBuffer{}, clearErr);
+  }
   if (!cfg.vocalAuditionPath.empty()) {
     std::string vocErr;
     (void)reloadVocalAudition(cfg.vocalAuditionPath, vocErr);
@@ -330,33 +420,69 @@ bool KaraokeDuplexSession::load(const SessionConfig& cfg, std::string& error) {
   return true;
 }
 
+bool KaraokeDuplexSession::waitSlotReadersDrain(AuditionSlot& slot, uint32_t timeoutMs) noexcept {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  int spins = 0;
+  while (slot.inFlightReaders.load(std::memory_order_seq_cst) != 0) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    if (++spins < 64) {
+      std::this_thread::yield();
+    } else {
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+  }
+  return true;
+}
+
+bool KaraokeDuplexSession::swapVocalAuditionBuffer(PcmBuffer&& nextBuffer, std::string& error) {
+  std::lock_guard<std::mutex> lk(auditionWriteMutex_);
+  const uint64_t oldGen = activeAuditionGen_.load(std::memory_order_seq_cst);
+  const size_t oldIdx = static_cast<size_t>(oldGen & 1ULL);
+  const size_t newIdx = 1U - oldIdx;
+  AuditionSlot& oldSlot = auditionSlots_[oldIdx];
+  AuditionSlot& newSlot = auditionSlots_[newIdx];
+
+  // 确保备用槽位已无任何历史在途读者后再覆写，绝不发生 UAF
+  if (!waitSlotReadersDrain(newSlot, 500)) {
+    error = "等待音频实时线程释放旧试听缓冲超时";
+    return false;
+  }
+
+  newSlot.buffer = std::move(nextBuffer);
+  const size_t nextFrames = newSlot.buffer.frameCount();
+  newSlot.frameCount.store(nextFrames, std::memory_order_release);
+  newSlot.dataPtr.store(nextFrames > 0 ? newSlot.buffer.samples.data() : nullptr, std::memory_order_release);
+
+  // seq_cst 发布新代数：此后进入 RT 回调的线程只能看到新槽位；旧槽位在途读者排空后即可安全释放
+  activeAuditionGen_.store(oldGen + 1ULL, std::memory_order_seq_cst);
+
+  if (waitSlotReadersDrain(oldSlot, 500)) {
+    oldSlot.dataPtr.store(nullptr, std::memory_order_release);
+    oldSlot.frameCount.store(0, std::memory_order_release);
+    oldSlot.buffer = PcmBuffer{};
+  }
+  return true;
+}
+
 bool KaraokeDuplexSession::reloadVocalAudition(const std::string& vocalWavPath, std::string& error) {
   const int prevState = state_.load(std::memory_order_acquire);
   if (prevState == static_cast<int>(SessionState::Recording) || prevState == static_cast<int>(SessionState::CountIn)) {
     error = "录音进行中无法切换试听人声轨";
     return false;
   }
-  const bool wasPlaying = (prevState == static_cast<int>(SessionState::Playing));
-  if (wasPlaying) state_.store(static_cast<int>(SessionState::Paused), std::memory_order_release);
-  vocalAuditionPtr_.store(nullptr, std::memory_order_release);
-  vocalAuditionFrames_.store(0, std::memory_order_release);
-  // Brief yield so any in-flight IOProc finishes before vector reallocation
-  std::this_thread::sleep_for(std::chrono::milliseconds(15));
 
-  if (vocalWavPath.empty()) {
-    vocalAudition_ = PcmBuffer{};
-  } else {
+  // 在锁外完成磁盘解码与重采样，失败时不中断当前播放
+  PcmBuffer prepared;
+  if (!vocalWavPath.empty()) {
     PcmBuffer raw;
     if (!readWavFile(vocalWavPath, raw, error)) {
-      if (wasPlaying) state_.store(static_cast<int>(SessionState::Playing), std::memory_order_release);
       return false;
     }
-    vocalAudition_ = resampleAndConvert(raw, sampleRateHz_, 2);
-    vocalAuditionFrames_.store(vocalAudition_.frameCount(), std::memory_order_relaxed);
-    vocalAuditionPtr_.store(vocalAudition_.samples.data(), std::memory_order_release);
+    prepared = resampleAndConvert(raw, sampleRateHz_, 2);
   }
-  if (wasPlaying) state_.store(static_cast<int>(SessionState::Playing), std::memory_order_release);
-  return true;
+  return swapVocalAuditionBuffer(std::move(prepared), error);
 }
 
 bool KaraokeDuplexSession::ensureDevicesStarted(bool needInput, std::string& error) {
@@ -367,6 +493,18 @@ bool KaraokeDuplexSession::ensureDevicesStarted(bool needInput, std::string& err
   if (needInput && inputDeviceId_ == kAudioObjectUnknown) {
     error = "未找到可用的 CoreAudio 输入设备（请先连接 Apogee 或麦克风）";
     return false;
+  }
+
+  // 启动任何 IOProc 前校验/切换输入与输出流虚拟格式为 32-bit Float
+  if (!outputRunning_) {
+    if (!ensureScopeStreamsFloat32(outputDeviceId_, kAudioObjectPropertyScopeOutput, "输出", error)) {
+      return false;
+    }
+  }
+  if (needInput) {
+    if (!ensureScopeStreamsFloat32(inputDeviceId_, kAudioObjectPropertyScopeInput, "输入", error)) {
+      return false;
+    }
   }
 
   if (!outputRunning_) {
@@ -514,6 +652,7 @@ bool KaraokeDuplexSession::startRecord(double startPositionMs, int countInBeats,
   }
   ringWritePos_.store(0, std::memory_order_release);
   ringReadPos_.store(0, std::memory_order_release);
+  monitorRing_.reset();
   clippedSamples_.store(0, std::memory_order_relaxed);
   overflowCount_.store(0, std::memory_order_relaxed);
 
@@ -591,6 +730,7 @@ void KaraokeDuplexSession::stop() {
   state_.store(static_cast<int>(SessionState::Idle), std::memory_order_release);
   stopDrainThread();
   stopDevices();
+  monitorRing_.reset();
   playFramePos_.store(0, std::memory_order_release);
   inputPeakAbs_.store(0.0f, std::memory_order_relaxed);
   outputPeakAbs_.store(0.0f, std::memory_order_relaxed);
@@ -701,6 +841,7 @@ void KaraokeDuplexSession::processInputCallback(const AudioBufferList* inInputDa
   if (!srcPtr || frames == 0) return;
 
   const bool rec = (state_.load(std::memory_order_acquire) == static_cast<int>(SessionState::Recording));
+  const bool monOn = rec && softwareMonitorOn_.load(std::memory_order_acquire);
   uint64_t w = ringWritePos_.load(std::memory_order_relaxed);
   const uint64_t r = ringReadPos_.load(std::memory_order_acquire);
   const size_t ringCap = recordRing_.size();
@@ -708,14 +849,12 @@ void KaraokeDuplexSession::processInputCallback(const AudioBufferList* inInputDa
   float blockPeak = 0.0f;
   uint64_t clips = 0;
   uint64_t overflows = 0;
-  float lastMon = 0.0f;
 
   for (size_t i = 0; i < frames; ++i) {
     const float s = srcPtr[i * stride];
     const float a = std::fabs(s);
     if (a > blockPeak) blockPeak = a;
     if (a >= 0.999f) ++clips;
-    lastMon = s;
     if (rec) {
       if ((w - r) < ringCap - 1) {
         recordRing_[static_cast<size_t>(w & ringMask_)] = s;
@@ -727,7 +866,10 @@ void KaraokeDuplexSession::processInputCallback(const AudioBufferList* inInputDa
   }
 
   if (rec) ringWritePos_.store(w, std::memory_order_release);
-  lastMonitorSample_.store(lastMon, std::memory_order_relaxed);
+  if (monOn) {
+    // 逐帧推入无锁 SPSC 软件监听环，供输出回调逐帧还原波形
+    (void)monitorRing_.pushBlock(srcPtr, frames, stride);
+  }
   // Smooth decay for input peak meter
   const float prevPk = inputPeakAbs_.load(std::memory_order_relaxed);
   inputPeakAbs_.store(std::max(blockPeak, prevPk * 0.85f), std::memory_order_relaxed);
@@ -817,17 +959,47 @@ void KaraokeDuplexSession::processOutputCallback(AudioBufferList* outOutputData)
   // Playing or Recording: stream backing + smooth guide + optional audition vocal
   const size_t totalFrames = backing_.frameCount();
   const size_t guideFrames = guide_.frameCount();
-  const float* audPtr = (st == static_cast<int>(SessionState::Playing))
-                            ? vocalAuditionPtr_.load(std::memory_order_acquire)
-                            : nullptr;
-  const size_t audFrames = audPtr ? vocalAuditionFrames_.load(std::memory_order_relaxed) : 0;
+
+  // 无锁双槽 RCU 读端：先递增在途读者计数再二次校验代数，确保写端绝不提前释放缓冲
+  AuditionSlot* acquiredAudSlot = nullptr;
+  const float* audPtr = nullptr;
+  size_t audFrames = 0;
+  if (st == static_cast<int>(SessionState::Playing)) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      const uint64_t gen = activeAuditionGen_.load(std::memory_order_seq_cst);
+      AuditionSlot& slot = auditionSlots_[static_cast<size_t>(gen & 1ULL)];
+      slot.inFlightReaders.fetch_add(1U, std::memory_order_seq_cst);
+      if (activeAuditionGen_.load(std::memory_order_seq_cst) == gen) {
+        acquiredAudSlot = &slot;
+        audPtr = slot.dataPtr.load(std::memory_order_acquire);
+        audFrames = slot.frameCount.load(std::memory_order_acquire);
+        break;
+      }
+      slot.inFlightReaders.fetch_sub(1U, std::memory_order_release);
+    }
+  }
+  struct AuditionReadGuard {
+    AuditionSlot* slot;
+    ~AuditionReadGuard() {
+      if (slot) slot->inFlightReaders.fetch_sub(1U, std::memory_order_release);
+    }
+  } audReadGuard{acquiredAudSlot};
 
   const float tgtB = targetBackingGain_.load(std::memory_order_relaxed);
   const float tgtG = targetGuideGain_.load(std::memory_order_relaxed);
   const float tgtV = targetVocalGain_.load(std::memory_order_relaxed);
-  const bool swMon = (st == static_cast<int>(SessionState::Recording)) && softwareMonitorOn_.load(std::memory_order_relaxed);
+  const bool swMon = (st == static_cast<int>(SessionState::Recording)) && softwareMonitorOn_.load(std::memory_order_acquire);
   const float swMonGain = softwareMonitorGain_.load(std::memory_order_relaxed);
-  const float monSample = swMon ? lastMonitorSample_.load(std::memory_order_relaxed) * swMonGain : 0.0f;
+  if (swMon) {
+    // 防止异钟积压造成高延迟：超出安全水位时丢弃最旧样本
+    const size_t maxBacklog = std::max<size_t>(frames * 4, 2048);
+    if (monitorRing_.available() > maxBacklog) {
+      (void)monitorRing_.trimToMaxBuffered(frames * 2);
+    }
+  } else {
+    // 关闭监听时清空残留样本，避免下次开启时吐出旧声音
+    (void)monitorRing_.trimToMaxBuffered(0);
+  }
 
   uint64_t pos = playFramePos_.load(std::memory_order_acquire);
   for (size_t i = 0; i < frames; ++i) {
@@ -835,36 +1007,75 @@ void KaraokeDuplexSession::processOutputCallback(AudioBufferList* outOutputData)
     smoothGuideGain_ += (tgtG - smoothGuideGain_) * 0.005f;
     smoothVocalGain_ += (tgtV - smoothVocalGain_) * 0.005f;
 
-    if (pos >= totalFrames) {
-      if (st == static_cast<int>(SessionState::Playing)) {
-        state_.store(static_cast<int>(SessionState::Idle), std::memory_order_release);
+    float l = 0.0f;
+    float r = 0.0f;
+    if (pos < totalFrames) {
+      l = backing_.samples[pos * 2] * smoothBackingGain_;
+      r = backing_.samples[pos * 2 + 1] * smoothBackingGain_;
+      if (guideFrames > 0 && pos < guideFrames && smoothGuideGain_ > 1e-4f) {
+        l += guide_.samples[pos * 2] * smoothGuideGain_;
+        r += guide_.samples[pos * 2 + 1] * smoothGuideGain_;
       }
+      if (audPtr && pos < audFrames && smoothVocalGain_ > 1e-4f) {
+        l += audPtr[pos * 2] * smoothVocalGain_;
+        r += audPtr[pos * 2 + 1] * smoothVocalGain_;
+      }
+      ++pos;
+    } else if (st == static_cast<int>(SessionState::Playing)) {
+      state_.store(static_cast<int>(SessionState::Idle), std::memory_order_release);
       break;
     }
 
-    float l = backing_.samples[pos * 2] * smoothBackingGain_;
-    float r = backing_.samples[pos * 2 + 1] * smoothBackingGain_;
-    if (guideFrames > 0 && pos < guideFrames && smoothGuideGain_ > 1e-4f) {
-      l += guide_.samples[pos * 2] * smoothGuideGain_;
-      r += guide_.samples[pos * 2 + 1] * smoothGuideGain_;
-    }
-    if (audPtr && pos < audFrames && smoothVocalGain_ > 1e-4f) {
-      l += audPtr[pos * 2] * smoothVocalGain_;
-      r += audPtr[pos * 2 + 1] * smoothVocalGain_;
-    }
     if (swMon) {
+      // 逐帧从无锁 SPSC 监听环弹出（欠载返回 0.0f）
+      const float monSample = monitorRing_.popOrZero() * swMonGain;
       l += monSample;
       r += monSample;
     }
-    l = std::clamp(l, -0.999f, 0.999f);
-    r = std::clamp(r, -0.999f, 0.999f);
-    outL[i * strideL] = l;
-    if (outR != outL) outR[i * strideR] = r;
-    blockPeak = std::max(blockPeak, std::max(std::fabs(l), std::fabs(r)));
-    ++pos;
+
+    if (outR == outL) {
+      const float mono = std::clamp(0.5f * (l + r), -0.999f, 0.999f);
+      outL[i * strideL] = mono;
+      blockPeak = std::max(blockPeak, std::fabs(mono));
+    } else {
+      l = std::clamp(l, -0.999f, 0.999f);
+      r = std::clamp(r, -0.999f, 0.999f);
+      outL[i * strideL] = l;
+      outR[i * strideR] = r;
+      blockPeak = std::max(blockPeak, std::max(std::fabs(l), std::fabs(r)));
+    }
   }
   playFramePos_.store(pos, std::memory_order_release);
   outputPeakAbs_.store(std::max(blockPeak, outputPeakAbs_.load(std::memory_order_relaxed) * 0.85f), std::memory_order_relaxed);
+}
+
+void KaraokeDuplexSession::loadBuffersForTest(PcmBuffer backingStereo, uint32_t sampleRateHz) {
+  stop();
+  sampleRateHz_ = sampleRateHz;
+  backing_ = std::move(backingStereo);
+  guide_ = PcmBuffer{};
+  std::string err;
+  (void)swapVocalAuditionBuffer(PcmBuffer{}, err);
+  smoothBackingGain_ = targetBackingGain_.load(std::memory_order_relaxed);
+  smoothGuideGain_ = targetGuideGain_.load(std::memory_order_relaxed);
+  smoothVocalGain_ = targetVocalGain_.load(std::memory_order_relaxed);
+}
+
+void KaraokeDuplexSession::setStateForTest(SessionState state, uint64_t framePos) noexcept {
+  playFramePos_.store(framePos, std::memory_order_release);
+  state_.store(static_cast<int>(state), std::memory_order_release);
+}
+
+bool KaraokeDuplexSession::swapVocalAuditionForTest(PcmBuffer vocalStereo, std::string& error) {
+  return swapVocalAuditionBuffer(std::move(vocalStereo), error);
+}
+
+void KaraokeDuplexSession::invokeInputCallbackForTest(const AudioBufferList* inInputData) noexcept {
+  if (inInputData) processInputCallback(inInputData);
+}
+
+void KaraokeDuplexSession::invokeOutputCallbackForTest(AudioBufferList* outOutputData) noexcept {
+  if (outOutputData) processOutputCallback(outOutputData);
 }
 
 } // namespace mousa::karaoke

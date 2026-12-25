@@ -67,6 +67,7 @@ import type {
   PublicAggregatedSearchResult,
   TypedIpcEvent,
   MousaDaily35CommandPayloads,
+  MousaDaily35CommandResults,
   MousaDaily35Issue,
   MousaFeedbackResult,
   MousaHeartPlaylistPage,
@@ -158,6 +159,9 @@ export interface MousaDaily35PublicApi {
   getLocalChannelPreviews: (request?: MousaDaily35CommandPayloads['mousaDaily35.getLocalChannelPreviews']) => Promise<MousaLocalChannelPreviewsResult>
   getLocalArtworkBatch: (request: MousaDaily35CommandPayloads['mousaDaily35.getLocalArtworkBatch']) => Promise<MousaLocalArtworkBatchResult>
   getRecentLocalAlbums?: (request?: MousaDaily35CommandPayloads['mousaDaily35.getRecentLocalAlbums']) => Promise<MousaRecentLocalAlbumsResult>
+  heartbeatStart?: (request?: MousaDaily35CommandPayloads['mousaDaily35.heartbeatStart']) => Promise<MousaDaily35CommandResults['mousaDaily35.heartbeatStart']>
+  heartbeatNext?: (request: MousaDaily35CommandPayloads['mousaDaily35.heartbeatNext']) => Promise<MousaDaily35CommandResults['mousaDaily35.heartbeatNext']>
+  heartbeatFeedback?: (request: MousaDaily35CommandPayloads['mousaDaily35.heartbeatFeedback']) => Promise<MousaDaily35CommandResults['mousaDaily35.heartbeatFeedback']>
 }
 
 export type AppCommand = 'show-queue'

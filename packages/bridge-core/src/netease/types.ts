@@ -78,8 +78,8 @@ export interface NeteasePort {
     quality: QualityLevel,
     options?: NeteaseRequestOptions,
   ): Promise<ResolvedAudioStream>;
-  searchTracks(query: string, page: PageRequest): Promise<Page<TrackSummary>>;
-  searchArtists(query: string, page: PageRequest): Promise<Page<ArtistSummary>>;
+  searchTracks(query: string, page: PageRequest, options?: NeteaseRequestOptions): Promise<Page<TrackSummary>>;
+  searchArtists(query: string, page: PageRequest, options?: NeteaseRequestOptions): Promise<Page<ArtistSummary>>;
   searchAlbums(query: string, page: PageRequest): Promise<Page<AlbumSummary>>;
   searchSuggestions?(query: string): Promise<{ keywords: string[] }>;
   getArtistProfile?(artistId: string): Promise<import('@music-bridge/contracts').NeteaseArtistProfile>;
@@ -89,17 +89,19 @@ export interface NeteasePort {
   getLikedTracks(page: PageRequest): Promise<Page<TrackSummary>>;
   isTrackLiked(trackId: string): Promise<{ liked: boolean }>;
   likeTrack(trackId: string, liked: boolean): Promise<{ liked: boolean }>;
-  getUserPlaylists(): Promise<readonly PlaylistSummary[]>;
-  getPlaylist(playlistId: string, page: PageRequest): Promise<PlaylistDetail>;
+  getUserPlaylists(options?: NeteaseRequestOptions): Promise<readonly PlaylistSummary[]>;
+  getPlaylist(playlistId: string, page: PageRequest, options?: NeteaseRequestOptions): Promise<PlaylistDetail>;
   getPublicAccountProfile(): Promise<PublicAccountProfile>;
   /** Audit #20: Stable, private hashed NetEase account key (independent of displayName changes). */
   getPrivateAccountKey?(): string | undefined;
-  getDailyRecommendations(): Promise<DailyRecommendationsSnapshot>;
+  getDailyRecommendations(options?: NeteaseRequestOptions): Promise<DailyRecommendationsSnapshot>;
   getLyrics?(trackId: string, options?: NeteaseRequestOptions): Promise<LyricsSnapshot>;
-  getSimilarTracks?(trackId: string): Promise<readonly TrackSummary[]>;
-  getSimilarArtists?(artistId: string): Promise<readonly ArtistSummary[]>;
-  getSimilarPlaylists?(trackId: string): Promise<readonly PlaylistSummary[]>;
-  getArtistTopTracks?(artistId: string): Promise<readonly TrackSummary[]>;
+  getSimilarTracks?(trackId: string, options?: NeteaseRequestOptions): Promise<readonly TrackSummary[]>;
+  getSimilarArtists?(artistId: string, options?: NeteaseRequestOptions): Promise<readonly ArtistSummary[]>;
+  getSimilarPlaylists?(trackId: string, options?: NeteaseRequestOptions): Promise<readonly PlaylistSummary[]>;
+  getArtistTopTracks?(artistId: string, options?: NeteaseRequestOptions): Promise<readonly TrackSummary[]>;
+  /** 只读获取网易云心动模式候选序列（绝不回写红心或歌单）。 */
+  getHeartbeatList?(songId: string, playlistId: string, options?: NeteaseRequestOptions): Promise<readonly TrackSummary[]>;
 }
 
 /** 仅可信移动适配器可用；调用者不能传 Cookie、URL、代理或任意 SDK 方法名。 */

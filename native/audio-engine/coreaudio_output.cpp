@@ -140,6 +140,59 @@ uint32_t bytesPerFrameForFormat(HalWireFormat fmt) noexcept {
   return 8;
 }
 
+// 立体声帧安全下混为单声道帧（无越界，覆盖全部线格式）
+void downmixStereoFrameToMono(const uint8_t* src, uint8_t* dst, HalWireFormat fmt) noexcept {
+  switch (fmt) {
+    case HalWireFormat::Float32: {
+      float l = 0.0f, r = 0.0f;
+      std::memcpy(&l, src, 4);
+      std::memcpy(&r, src + 4, 4);
+      const float m = 0.5f * (l + r);
+      std::memcpy(dst, &m, 4);
+      return;
+    }
+    case HalWireFormat::Int32: {
+      int32_t l = 0, r = 0;
+      std::memcpy(&l, src, 4);
+      std::memcpy(&r, src + 4, 4);
+      const int32_t m = static_cast<int32_t>((static_cast<int64_t>(l) + static_cast<int64_t>(r)) / 2);
+      std::memcpy(dst, &m, 4);
+      return;
+    }
+    case HalWireFormat::Int24In32Lo: {
+      uint32_t rawL = 0, rawR = 0;
+      std::memcpy(&rawL, src, 4);
+      std::memcpy(&rawR, src + 4, 4);
+      int32_t l = static_cast<int32_t>(rawL & 0x00FFFFFFU);
+      int32_t r = static_cast<int32_t>(rawR & 0x00FFFFFFU);
+      if (l & 0x800000) l |= ~0xFFFFFF;
+      if (r & 0x800000) r |= ~0xFFFFFF;
+      const uint32_t m = static_cast<uint32_t>((l + r) / 2) & 0x00FFFFFFU;
+      std::memcpy(dst, &m, 4);
+      return;
+    }
+    case HalWireFormat::Int24Packed: {
+      int32_t l = static_cast<int32_t>(src[0]) | (static_cast<int32_t>(src[1]) << 8) | (static_cast<int32_t>(src[2]) << 16);
+      int32_t r = static_cast<int32_t>(src[3]) | (static_cast<int32_t>(src[4]) << 8) | (static_cast<int32_t>(src[5]) << 16);
+      if (l & 0x800000) l |= ~0xFFFFFF;
+      if (r & 0x800000) r |= ~0xFFFFFF;
+      const int32_t m = (l + r) / 2;
+      dst[0] = static_cast<uint8_t>(m & 0xFF);
+      dst[1] = static_cast<uint8_t>((m >> 8) & 0xFF);
+      dst[2] = static_cast<uint8_t>((m >> 16) & 0xFF);
+      return;
+    }
+    case HalWireFormat::Int16: {
+      int16_t l = 0, r = 0;
+      std::memcpy(&l, src, 2);
+      std::memcpy(&r, src + 2, 2);
+      const int16_t m = static_cast<int16_t>((static_cast<int32_t>(l) + static_cast<int32_t>(r)) / 2);
+      std::memcpy(dst, &m, 2);
+      return;
+    }
+  }
+}
+
 } // namespace
 
 std::vector<CoreAudioDeviceInfo> listCoreAudioOutputDevices() {
@@ -315,7 +368,7 @@ bool CoreAudioOutput::negotiateIntegerFormat(AudioStreamID stream, uint32_t samp
     for (const auto& item : formats) {
       const auto& f = item.mFormat;
       if (f.mFormatID != kAudioFormatLinearPCM) continue;
-      if (f.mChannelsPerFrame < 2) continue;
+      if (f.mChannelsPerFrame < (requireIntegerForDop ? 2U : 1U)) continue;
       if ((f.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0) continue; // Reject big-endian
       if (sampleRate < item.mSampleRateRange.mMinimum - 1.0 || sampleRate > item.mSampleRateRange.mMaximum + 1.0) continue;
       const bool isInt = (f.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0 &&
@@ -408,10 +461,22 @@ bool CoreAudioOutput::negotiateIntegerFormat(AudioStreamID stream, uint32_t samp
   return false;
 }
 
-bool CoreAudioOutput::matchesOpenFormat(const CoreAudioOpenRequest& req) const noexcept {
+bool CoreAudioOutput::matchesOpenFormat(const CoreAudioOpenRequest& req) const {
   if (!isOpen() || hasHardwareError()) return false;
-  return openedDeviceUid_ == req.deviceUid &&
-         facts_.actualSampleRateHz == req.targetSampleRateHz &&
+  // 当请求 "default" 时实时解析当前系统默认输出设备 UID，确保切换系统默认设备时能正确重新打开
+  std::string targetUid = req.deviceUid;
+  if (targetUid.empty() || targetUid == "default") {
+    AudioObjectID currentDefault = kAudioObjectUnknown;
+    if (!getProp(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice,
+                 kAudioObjectPropertyScopeGlobal, currentDefault) ||
+        currentDefault == kAudioObjectUnknown || currentDefault != deviceId_) {
+      return false;
+    }
+    targetUid = getStringProp(currentDefault, kAudioDevicePropertyDeviceUID);
+  }
+  if (targetUid.empty() || resolvedDeviceUid_ != targetUid) return false;
+
+  return facts_.actualSampleRateHz == req.targetSampleRateHz &&
          openedReq_.exclusiveMode == req.exclusiveMode &&
          openedReq_.integerMode == req.integerMode &&
          facts_.dopActive == req.dopMode;
@@ -444,10 +509,16 @@ bool CoreAudioOutput::open(const CoreAudioOpenRequest& req, CoreAudioOpenFacts& 
     error = "所选设备没有可用的音频输出流";
     return false;
   }
+  const uint32_t outputChannels = countOutputChannels(device);
+  if (outputChannels == 0) {
+    error = "所选设备没有可用的音频输出声道";
+    return false;
+  }
 
   deviceId_ = device;
   streamId_ = streams[0];
   openedDeviceUid_ = req.deviceUid;
+  resolvedDeviceUid_ = getStringProp(device, kAudioDevicePropertyDeviceUID);
   openedReq_ = req;
   facts = {};
   facts.deviceName = getStringProp(device, kAudioObjectPropertyName);
@@ -471,10 +542,11 @@ bool CoreAudioOutput::open(const CoreAudioOpenRequest& req, CoreAudioOpenFacts& 
   facts.actualSampleRateHz = actualRate;
   const bool rateChanged = static_cast<uint32_t>(std::llround(rateBefore)) != actualRate;
 
-  // 3. Negotiate Integer Mode (mandatory for DoP bit-transparency!)
+  // 3. Negotiate Integer Mode (mandatory for DoP bit-transparency; DoP 仅支持双声道及以上设备)
+  const bool allowDop = req.dopMode && outputChannels >= 2;
   facts.integerModeActive = negotiateIntegerFormat(streamId_, actualRate, req.exclusiveMode, req.integerMode,
-                                                   req.dopMode, facts.wireFormat, facts.bitsPerChannel);
-  facts.dopActive = req.dopMode && facts.integerModeActive &&
+                                                   allowDop, facts.wireFormat, facts.bitsPerChannel);
+  facts.dopActive = allowDop && facts.integerModeActive &&
                     (facts.wireFormat == HalWireFormat::Int32 || facts.wireFormat == HalWireFormat::Int24In32Lo ||
                      facts.wireFormat == HalWireFormat::Int24Packed) &&
                     facts.actualSampleRateHz == req.targetSampleRateHz;
@@ -574,12 +646,19 @@ void CoreAudioOutput::close() {
   deviceId_ = kAudioObjectUnknown;
   streamId_ = kAudioObjectUnknown;
   openedDeviceUid_.clear();
+  resolvedDeviceUid_.clear();
 }
 
 size_t CoreAudioOutput::targetPrefillFrames() const noexcept {
-  // Keep ~40 ms buffered AFTER DSP so dragging PEQ/Loudness/Volume feels <45 ms responsive!
+  // 保持约 40 ms 缓冲（含 705.6/768 kHz 高采样率时需 30,720 帧，避免小上限引发高采样欠载）
   const size_t approx = static_cast<size_t>((static_cast<uint64_t>(facts_.actualSampleRateHz) * 40ULL) / 1000ULL);
-  return std::clamp<size_t>(approx, 1536, 16384);
+  return std::clamp<size_t>(approx, 1536, 32768);
+}
+
+size_t CoreAudioOutput::startupPrefillFrames() const noexcept {
+  // 按时长预填充约 30 ms（768 kHz 下 23,040 帧，彻底消除固定 1024 帧仅 1.33 ms 起播欠载）
+  const size_t approx = static_cast<size_t>((static_cast<uint64_t>(facts_.actualSampleRateHz) * 30ULL) / 1000ULL);
+  return std::clamp<size_t>(approx, 1024, targetPrefillFrames());
 }
 
 size_t CoreAudioOutput::bufferedFrames() const noexcept {
@@ -661,14 +740,18 @@ void CoreAudioOutput::writeSilenceToOutput(AudioBufferList* outOutputData, size_
 
     const size_t f = startFrame + i;
     if (nonInterleaved) {
-      auto* dstL = static_cast<uint8_t*>(outOutputData->mBuffers[0].mData);
-      auto* dstR = static_cast<uint8_t*>(outOutputData->mBuffers[1].mData);
-      std::memcpy(dstL + f * sampleBytes, sampleBuf, sampleBytes);
-      std::memcpy(dstR + f * sampleBytes, sampleBuf, sampleBytes);
-    } else {
+      if (outOutputData->mNumberBuffers >= 2 && outOutputData->mBuffers[0].mData && outOutputData->mBuffers[1].mData) {
+        auto* dstL = static_cast<uint8_t*>(outOutputData->mBuffers[0].mData);
+        auto* dstR = static_cast<uint8_t*>(outOutputData->mBuffers[1].mData);
+        std::memcpy(dstL + f * sampleBytes, sampleBuf, sampleBytes);
+        std::memcpy(dstR + f * sampleBytes, sampleBuf, sampleBytes);
+      }
+    } else if (outOutputData->mBuffers[0].mData && outCh >= 1) {
       auto* dst = static_cast<uint8_t*>(outOutputData->mBuffers[0].mData) + f * outCh * sampleBytes;
       std::memcpy(dst, sampleBuf, sampleBytes);
-      std::memcpy(dst + sampleBytes, sampleBuf, sampleBytes);
+      if (outCh >= 2) {
+        std::memcpy(dst + sampleBytes, sampleBuf, sampleBytes);
+      }
       if (outCh > 2) {
         std::memset(dst + 2 * sampleBytes, 0, (outCh - 2) * sampleBytes);
       }
@@ -740,7 +823,7 @@ OSStatus CoreAudioOutput::ioProcCallback(AudioObjectID, const AudioTimeStamp*, c
       }
     }
     outCh = buf.mNumberChannels;
-    if (outCh < 2 || (buf.mDataByteSize % (outCh * sampleBytes)) != 0) {
+    if (outCh == 0 || (outCh == 1 && self->facts_.dopActive) || (buf.mDataByteSize % (outCh * sampleBytes)) != 0) {
       zeroAll();
       self->hardwareFault_.store(true, std::memory_order_release);
       return noErr;
@@ -779,7 +862,14 @@ OSStatus CoreAudioOutput::ioProcCallback(AudioObjectID, const AudioTimeStamp*, c
     }
   } else {
     auto* dst = static_cast<uint8_t*>(outOutputData->mBuffers[0].mData);
-    if (outCh == 2) {
+    if (outCh == 1) {
+      // 单声道输出设备安全下混（立体声 L/R -> 单声道均值），杜绝越界写
+      for (size_t i = 0; i < toRead; ++i) {
+        const size_t idx = static_cast<size_t>((r + i) & kRingMask);
+        const uint8_t* src = self->ring_.data() + idx * self->frameBytes_;
+        downmixStereoFrameToMono(src, dst + i * sampleBytes, self->facts_.wireFormat);
+      }
+    } else if (outCh == 2) {
       if (toRead > 0) {
         const size_t idx = static_cast<size_t>(r & kRingMask);
         const size_t first = std::min(toRead, kRingCapacityFrames - idx);

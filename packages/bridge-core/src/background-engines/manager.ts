@@ -195,6 +195,7 @@ export class BackgroundEngineManager {
   private acousticStopping = false;
   private acousticStopKillTimer: ReturnType<typeof setTimeout> | null = null;
   private activeWorker: ChildProcess | null = null;
+  private lastProbedPendingAcousticCount: number | undefined;
   private yieldWatchTimer: ReturnType<typeof setInterval> | null = null;
   private transferAbort: AbortController | null = null;
   private lastEmitAt = 0;
@@ -533,7 +534,13 @@ export class BackgroundEngineManager {
     const idxStats = this.probes.getAudioIndexStats?.() ?? null;
     const rawCatalog = this.probes.getTotalCatalogTracks?.() ?? 0;
     const indexedCount = idxStats?.trackCount ?? 0;
-    const probedPending = this.probes.getPendingAcousticTrackCount?.();
+    // 声学索引运行中（实时进度由 worker stdout 推进）或媒体前台繁忙时，复用上次探针值，避免每 3s 快照在 Core 主线程触发 33 万行全库扫描。
+    const skipHeavyPendingProbe = (this.acousticTaskState === 'running' || Boolean(this.probes.isMediaBusy?.()))
+      && this.lastProbedPendingAcousticCount !== undefined;
+    const probedPending = skipHeavyPendingProbe
+      ? this.lastProbedPendingAcousticCount
+      : this.probes.getPendingAcousticTrackCount?.();
+    if (probedPending !== undefined) this.lastProbedPendingAcousticCount = probedPending;
     const pendingCount = probedPending !== undefined
       ? Math.max(0, probedPending)
       : Math.max(0, Math.max(rawCatalog, indexedCount) - indexedCount);
@@ -975,6 +982,7 @@ export class BackgroundEngineManager {
               p.on('close', c => c === 0 ? res() : rej(new Error(`index unpack failed (${c})`)));
             });
             fs.rmSync(idxZip, { force: true });
+            this.lastProbedPendingAcousticCount = undefined;
             await this.probes.reloadAudioIndex?.();
           }
         }
@@ -1117,7 +1125,10 @@ export class BackgroundEngineManager {
             if (typeof ev.total === 'number') this.acousticTotal = ev.total;
             if (typeof rate === 'number') this.acousticRatePerSec = Math.round(rate * 10) / 10;
             if (ev.detail && !this.acousticStopping) this.acousticDetail = ev.detail;
-            if (ev.published && !this.acousticStopping) void this.probes.reloadAudioIndex?.();
+            if (ev.published && !this.acousticStopping) {
+              this.lastProbedPendingAcousticCount = undefined;
+              void this.probes.reloadAudioIndex?.();
+            }
             this.emitChanged();
           } else if (ev.type === 'done') {
             doneReceipt = {
@@ -1179,6 +1190,7 @@ export class BackgroundEngineManager {
             ? `本次增量完成 ${indexed.toLocaleString()} 首并已热重载`
             : '本批未新增声学索引';
         }
+        this.lastProbedPendingAcousticCount = undefined;
         void this.probes.reloadAudioIndex?.();
       } else {
         // C8: 非 0 退出、被强杀或缺少 done 回执时不触发 reloadAudioIndex，保留原有效索引并暴露可重试错误

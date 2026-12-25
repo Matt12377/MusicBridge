@@ -354,7 +354,11 @@ export class GovernanceOverlayProjector {
     let revPart = '-';
     if (existing.has('governance_revisions')) {
       try {
-        const rows = db.prepare('SELECT domain, seq FROM governance_revisions ORDER BY domain').all() as Array<{ domain: string; seq: number }>;
+        // 仅监听 getTables() 实际加载的 7 个域，跳过高频写入但未参与投影的 recognition 域，
+        // 避免媒体处理中心第 3 步每推进一张识别就触发跨线程 31 万行全量重载冻结 Dataset Owner。
+        const rows = db.prepare(
+          "SELECT domain, seq FROM governance_revisions WHERE domain IN ('overlay','duration','alias','artwork','primary','works','bindings') ORDER BY domain",
+        ).all() as Array<{ domain: string; seq: number }>;
         revPart = rows.map(r => `${r.domain}=${Number(r.seq)}`).join(',');
       } catch {
         revPart = 'err';

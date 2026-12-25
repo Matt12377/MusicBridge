@@ -395,7 +395,7 @@ fn check_aac_entry(reader: &mut RemoteReader<'_>, at: u64, limit: u64) -> Result
 
 fn ape(reader: &mut RemoteReader<'_>) -> Result<Container> {
     let h = reader.range(0, 52)?; let version = le16(&h, 4); let descriptor = u64::from(le32(&h, 8));
-    if !(3980..=3990).contains(&version) || le32(&h, 12) != 24 || le32(&h, 28) != 0 { return Err(Failure("UNSUPPORTED")); }
+    if !(3980..=10999).contains(&version) || le32(&h, 12) != 24 || le32(&h, 28) != 0 { return Err(Failure("UNSUPPORTED")); }
     let seek_bytes = le32(&h, 16) as usize; let wave_bytes = u64::from(le32(&h, 20)); let frames_bytes = u64::from(le32(&h, 24));
     if descriptor < 52 || seek_bytes < 4 || seek_bytes % 4 != 0 || frames_bytes < 8 { return Err(Failure("PARSE_FAILED")); }
     let b = reader.range(descriptor, 24)?; let blocks = le32(&b, 4); let final_blocks = le32(&b, 8); let frames = le32(&b, 12);
@@ -528,7 +528,7 @@ fn dsd(reader: &mut RemoteReader<'_>) -> Result<Container> {
     while at < frm8_end {
         if frm8_end - at < 12 {
             let tail = reader.range(at, (frm8_end - at) as usize)?;
-            if tail.iter().all(|b| *b == 0) { at = frm8_end; break; }
+            if tail.iter().all(|b| *b == 0) { break; }
             return Err(Failure("PARSE_FAILED"));
         }
         let (id, n, start, next) = chunk(reader, at, frm8_end, &mut count)?;
@@ -567,21 +567,49 @@ fn dsd(reader: &mut RemoteReader<'_>) -> Result<Container> {
             }
             b"DSD " => { if !properties || data.is_some() || n == 0 { return Err(Failure("PARSE_FAILED")); } data = Some(n); }
             b"DST " | b"DSTI" => return Err(Failure("UNSUPPORTED")),
-            b"ID3 " => { if n >= 10 && n <= reader.budget.single_allocation_bytes as u64 { ranges.push((start, n as usize)); } }
+            b"ID3 " | b"id3 " => { if n >= 10 { if let Ok(len) = usize::try_from(n) { ranges.push((start, len)); } } }
             _ => {}
         }
         at = next;
     }
-    // Some SACD/Foobar tools append an ID3v2 tag immediately after FRM8.
-    if frm8_end + 10 <= reader.size {
-        if let Ok(tag) = reader.range(frm8_end, 10) {
-            if tag.starts_with(b"ID3") && [2, 3, 4].contains(&tag[3]) && tag[4] != 255 {
-                if let Ok(sync_n) = syncsafe(&tag[6..10]) {
-                    let id3_bytes = 10 + sync_n + if tag[3] == 4 && tag[5] & 16 != 0 { 10 } else { 0 };
-                    if id3_bytes <= reader.budget.single_allocation_bytes && frm8_end.saturating_add(id3_bytes as u64) <= reader.size {
-                        ranges.push((frm8_end, id3_bytes));
-                    }
+    // 部分 SACD/Foobar/JRiver/Audirvana 工具会在 FRM8 末尾追加裸 ID3v2 标签或 12 字节 ID3 块；
+    // 严格核验尾部边界与头结构，拒绝尾部垃圾字节。
+    if frm8_end < reader.size {
+        let mut tail_at = frm8_end;
+        if frm8_end % 2 == 1 && reader.size - frm8_end >= 1 && reader.range(frm8_end, 1)?[0] == 0 {
+            tail_at = frm8_end + 1;
+        }
+        if tail_at < reader.size {
+            let remaining = reader.size - tail_at;
+            if remaining < 10 { return Err(Failure("PARSE_FAILED")); }
+            let probe = reader.range(tail_at, remaining.min(12) as usize)?;
+            if probe.starts_with(b"ID3") && [2, 3, 4].contains(&probe[3]) && probe[4] != 255 {
+                let sync_n = syncsafe(&probe[6..10])?;
+                let footer = if probe[3] == 4 && probe[5] & 16 != 0 { 10 } else { 0 };
+                let id3_bytes = 10usize.checked_add(sync_n).and_then(|v| v.checked_add(footer)).ok_or(Failure("PARSE_FAILED"))?;
+                let id3_end = end(tail_at, id3_bytes as u64, reader.size)?;
+                if id3_end != reader.size && !(id3_end + 1 == reader.size && id3_bytes % 2 == 1 && reader.range(id3_end, 1)?[0] == 0) {
+                    return Err(Failure("PARSE_FAILED"));
                 }
+                ranges.push((tail_at, id3_bytes));
+            } else if probe.len() == 12 && matches!(&probe[..4], b"ID3 " | b"id3 ") {
+                let n = be64(&probe, 4);
+                let start = tail_at + 12;
+                let payload_end = end(start, n, reader.size)?;
+                if n < 10 { return Err(Failure("PARSE_FAILED")); }
+                if payload_end != reader.size && !(payload_end + 1 == reader.size && n % 2 == 1 && reader.range(payload_end, 1)?[0] == 0) {
+                    return Err(Failure("PARSE_FAILED"));
+                }
+                let tag = reader.range(start, 10)?;
+                if !tag.starts_with(b"ID3") || ![2, 3, 4].contains(&tag[3]) || tag[4] == 255 { return Err(Failure("PARSE_FAILED")); }
+                let sync_n = syncsafe(&tag[6..10])? as u64;
+                let footer = if tag[3] == 4 && tag[5] & 16 != 0 { 10u64 } else { 0 };
+                if 10u64.checked_add(sync_n).and_then(|v| v.checked_add(footer)).is_none_or(|total| total > n) {
+                    return Err(Failure("PARSE_FAILED"));
+                }
+                if let Ok(len) = usize::try_from(n) { ranges.push((start, len)); }
+            } else {
+                return Err(Failure("PARSE_FAILED"));
             }
         }
     }

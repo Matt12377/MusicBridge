@@ -25,7 +25,7 @@ import { DATASET_WORKBENCH_BOUNDS, type DatasetLyricsProviderStart } from '../..
 import { registerLocalWorkbenchIpc } from './local-library-workbench/workbench-ipc.js'
 import { registerLocalAlbumIpc } from './local-library-workbench/album-ipc.js'
 import { isLocalAlbumMainResponse } from '../../../../packages/bridge-core/src/collection/local-album-browser/main-protocol.js'
-import { createLocalNameTransport, createLocalArtworkProviders, createLocalArtworkWebNavigation } from './local-library-workbench/providers/index.js'
+import { createLocalNameTransport, createLocalArtworkProviders, createLocalArtworkWebNavigation, wrapNameSettingsWithAiHubPilot } from './local-library-workbench/providers/index.js'
 import { registerLocalArtworkNavigationPhysical } from './local-library-workbench/providers/artwork-web-navigation.js'
 import { normalizeLocalArtworkInWorker } from './local-artwork-image.js'
 import { resizeMobileProviderArtwork } from './mobile-artwork-image.js'
@@ -1410,7 +1410,8 @@ function createCurrentLocalWorkbenchResources(author: LocalWorkbenchRootMainAuth
   localWorkbenchNativeChooser = nativeChooser
   const settings = createLocalNameSettings({ file: path.join(coreDataDirectory, 'local-name-settings.json'),
     vault: new CredentialVault({ filePath: path.join(coreDataDirectory, 'local-name-cloud.credential'), storage: safeStorage }), securePrompt: nativeChooser.securePrompt })
-  const names = createLocalNameTransport({ getConfiguration: backend => settings.getConfiguration(backend), resolveSecret: (backend, configuration, signal) => settings.resolveSecret(backend, configuration, signal), ...(physicalTestTransport ? { fetch: physicalTestTransport.nameFetch } : {}) })
+  const pilotSettings = wrapNameSettingsWithAiHubPilot({ getConfiguration: backend => settings.getConfiguration(backend), resolveSecret: (backend, configuration, signal) => settings.resolveSecret(backend, configuration, signal) })
+  const names = createLocalNameTransport({ getConfiguration: backend => pilotSettings.getConfiguration(backend), resolveSecret: (backend, configuration, signal) => pilotSettings.resolveSecret!(backend, configuration, signal), ...(physicalTestTransport ? { fetch: physicalTestTransport.nameFetch } : {}) })
   const originalTransportState=physicalTestTransport?.readTransportAvailability
   const artwork = createLocalArtworkProviders({ normalize: async (bytes, signal) => (await normalizeLocalArtworkInWorker(bytes, signal)).image,
     ...(physicalTestTransport ? { transport: physicalTestTransport.artworkTransport } : {}),
@@ -2367,11 +2368,17 @@ function registerIpcHandlers(
   )
   registerPerformanceHandler('mousaDaily35:get-issue', (event, payload: unknown) =>
     invokeCore(event, () => {
-      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as { timeZone?: string; targetClient?: 'desktop' | 'mobile' | 'roon'; refresh?: boolean }
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as {
+        timeZone?: string
+        targetClient?: 'desktop' | 'mobile' | 'roon'
+        refresh?: boolean
+        localOnly?: boolean
+      }
       return supervisor.request('mousaDaily35.getIssue', {
         ...(typeof p.timeZone === 'string' ? { timeZone: p.timeZone } : {}),
         targetClient: p.targetClient ?? 'desktop',
         ...(typeof p.refresh === 'boolean' ? { refresh: p.refresh } : {}),
+        ...(typeof p.localOnly === 'boolean' ? { localOnly: p.localOnly } : {}),
       })
     }),
   )
@@ -2432,6 +2439,51 @@ function registerIpcHandlers(
       const limit = typeof p.limit === 'number' && Number.isSafeInteger(p.limit) && p.limit >= 1 && p.limit <= 60 ? p.limit : undefined
       return supervisor.request('mousaDaily35.getRecentLocalAlbums', {
         ...(limit !== undefined ? { limit } : {}),
+      })
+    }),
+  )
+  registerPerformanceHandler('mousaDaily35:heartbeat-start', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as Record<string, unknown>
+      return supervisor.request('mousaDaily35.heartbeatStart', {
+        ...(typeof p.seedRecordingId === 'string' ? { seedRecordingId: p.seedRecordingId } : {}),
+        ...(typeof p.seedLocalTrackId === 'string' ? { seedLocalTrackId: p.seedLocalTrackId } : {}),
+        ...(typeof p.seedNeteaseTrackId === 'string' ? { seedNeteaseTrackId: p.seedNeteaseTrackId } : {}),
+        ...(typeof p.mode === 'string' ? { mode: p.mode as import('@music-bridge/contracts').MousaHeartbeatMode } : {}),
+        ...(typeof p.localOnly === 'boolean' ? { localOnly: p.localOnly } : {}),
+        ...(typeof p.batchSize === 'number' ? { batchSize: p.batchSize } : {}),
+        targetClient: (p.targetClient === 'mobile' || p.targetClient === 'roon' ? p.targetClient : 'desktop'),
+      })
+    }),
+  )
+  registerPerformanceHandler('mousaDaily35:heartbeat-next', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as Record<string, unknown>
+      if (typeof p.sessionId !== 'string' || !p.sessionId.trim()) {
+        return publicIpcFailure('INVALID_IPC_REQUEST', '缺少心动模式会话 ID')
+      }
+      return supervisor.request('mousaDaily35.heartbeatNext', {
+        sessionId: p.sessionId,
+        ...(typeof p.count === 'number' ? { count: p.count } : {}),
+        ...(typeof p.mode === 'string' ? { mode: p.mode as import('@music-bridge/contracts').MousaHeartbeatMode } : {}),
+        ...(typeof p.localOnly === 'boolean' ? { localOnly: p.localOnly } : {}),
+        targetClient: (p.targetClient === 'mobile' || p.targetClient === 'roon' ? p.targetClient : 'desktop'),
+      })
+    }),
+  )
+  registerPerformanceHandler('mousaDaily35:heartbeat-feedback', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as Record<string, unknown>
+      if (typeof p.sessionId !== 'string' || !p.sessionId.trim() || typeof p.recordingId !== 'string' || !p.recordingId.trim() || typeof p.signal !== 'string') {
+        return publicIpcFailure('INVALID_IPC_REQUEST', '缺少有效的心动反馈参数')
+      }
+      return supervisor.request('mousaDaily35.heartbeatFeedback', {
+        sessionId: p.sessionId,
+        recordingId: p.recordingId,
+        signal: p.signal as import('@music-bridge/contracts').MousaHeartbeatFeedbackSignal,
+        ...(typeof p.listenedMs === 'number' ? { listenedMs: p.listenedMs } : {}),
+        ...(typeof p.replacementCount === 'number' ? { replacementCount: p.replacementCount } : {}),
+        targetClient: (p.targetClient === 'mobile' || p.targetClient === 'roon' ? p.targetClient : 'desktop'),
       })
     }),
   )

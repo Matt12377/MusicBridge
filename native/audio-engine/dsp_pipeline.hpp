@@ -279,6 +279,7 @@ class DspPipeline64 {
   DspPipeline64();
 
   void prepare(uint32_t sampleRateHz);
+  bool isPreparedForSampleRate(uint32_t sampleRateHz) const noexcept;
   void updateConfig(const DspConfig& config);
   void resetState();
   void resetClipCounter();
@@ -288,6 +289,8 @@ class DspPipeline64 {
   bool isBitPerfectOutput(bool isFloatWire, uint32_t sourceBitsPerSample = 0,
                           uint32_t outputBitsPerSample = 0, bool sourceIsLossless = true) const noexcept;
   size_t latencyFrames() const noexcept;
+  // 非无缝切歌 EOF 时用于完整冲刷长 IR 卷积尾音的帧数（带合理时长上限）
+  size_t tailDrainFrames() const noexcept;
 
   // Process stereo 64-bit double buffers in place. Thread-safe with updateConfig().
   // Order strictly follows ADR-054: Leveling+Headroom -> PEQ -> Convolution -> Loudness -> Software Volume -> Meter.
@@ -345,6 +348,7 @@ class DspPipeline64 {
 
   mutable std::mutex mutex_;
   uint32_t sampleRateHz_ = 44100;
+  bool prepared_ = false;
   DspConfig config_;
   ActiveParams current_;
   ActiveParams previous_;
@@ -378,6 +382,26 @@ class DspPipeline64 {
   std::atomic<double> peakDbRight_{-120.0};
   std::atomic<uint64_t> clippedSamples_{0};
 };
+
+// 判断当前 DSD 播放配置是否允许走 DoP 直通（任何启用 DSP/音量平衡/房间校正/软件音量衰减的场景必须回退 PCM）
+inline bool shouldUseDopForDsp(const DspConfig& dspConfig,
+                               bool isCoreAudioOutput,
+                               bool isDsd,
+                               bool dopEnabled,
+                               uint32_t dopSampleRateHz,
+                               uint32_t maxSampleRateHz) noexcept {
+  if (!isCoreAudioOutput || !isDsd || !dopEnabled || dopSampleRateHz == 0) return false;
+  if (maxSampleRateHz != 0 && dopSampleRateHz > maxSampleRateHz) return false;
+  if (dspConfig.softwareVolumeDb < -0.05) return false;
+  if (dspConfig.roomCorrection.enabled) return false;
+  if (dspConfig.studioTone.enabled) return false;
+  if (!dspConfig.studioTone.present && !dspConfig.pureDirect) return false;
+  // Direct Source 下的独立音量平衡同样需要 64-bit DSP，不能被 DoP 静默吞掉
+  if (dspConfig.volumeLevelingEnabled && std::abs(dspConfig.volumeLevelingGainDb) >= 0.05) {
+    return false;
+  }
+  return true;
+}
 
 // Stateful DoP negotiation guard: remembers when a DAC declines DoP so playback
 // streams monotonically in 64-bit FIR PCM instead of looping re-opens every chunk.

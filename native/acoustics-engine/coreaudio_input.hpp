@@ -41,6 +41,9 @@ struct CaptureSessionStats {
 // Enumerates all macOS CoreAudio input devices with exact physical stream & channel layout.
 std::vector<InputDeviceInfo> enumerateCoreAudioInputDevices();
 
+// 校验 AudioStreamBasicDescription 是否为本机小端 32-bit Float 线性 PCM 格式
+bool isNativeFloat32StreamFormat(const AudioStreamBasicDescription& fmt) noexcept;
+
 // Lock-free real-time CoreAudio input recorder (zero heap alloc / zero mutex / zero I/O inside IOProc!).
 // Handles both Interleaved and Non-Interleaved AudioBufferList layouts (RME UCX II, Apogee Symphony Desktop, USB mics).
 class CoreAudioInputCapture {

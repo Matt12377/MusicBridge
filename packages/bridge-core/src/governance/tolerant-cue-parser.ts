@@ -23,6 +23,16 @@ function decodeCueBuffer(buf: Buffer): { text: string; encoding: string } {
   if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
     return { text: buf.subarray(2).toString('utf16le'), encoding: 'utf16le' };
   }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const body = Buffer.from(buf.subarray(2));
+    if (body.length % 2 === 1) body[body.length - 1] = 0;
+    const swapped = Buffer.allocUnsafe(body.length - (body.length % 2));
+    for (let i = 0; i < swapped.length; i += 2) {
+      swapped[i] = body[i + 1]!;
+      swapped[i + 1] = body[i]!;
+    }
+    return { text: swapped.toString('utf16le'), encoding: 'utf16be' };
+  }
   if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
     return { text: buf.subarray(3).toString('utf8'), encoding: 'utf8-bom' };
   }
@@ -85,6 +95,9 @@ export function parseTolerantCueText(text: string, encoding = 'utf8'): TolerantC
   let albumPerformer: string | undefined;
   let year: number | undefined;
   let declaredFile: string | undefined;
+  const distinctFiles = new Set<string>();
+  let tracksInCurrentFile = 0;
+  let filesWithTracks = 0;
 
   let currentTrack: {
     trackNumber: number;
@@ -126,7 +139,13 @@ export function parseTolerantCueText(text: string, encoding = 'utf8'): TolerantC
     // FILE "..." WAVE
     const fileMatch = /^FILE\s+(.+?)\s+(?:WAVE|MP3|AIFF|BINARY|MOTOROLA|FLAC|APE)\s*$/iu.exec(line);
     if (fileMatch) {
-      if (!declaredFile) declaredFile = unquoteCueValue(fileMatch[1]!);
+      flushTrack();
+      const name = unquoteCueValue(fileMatch[1]!);
+      if (name) {
+        if (!declaredFile) declaredFile = name;
+        distinctFiles.add(name.toLocaleLowerCase());
+      }
+      tracksInCurrentFile = 0;
       continue;
     }
 
@@ -135,6 +154,8 @@ export function parseTolerantCueText(text: string, encoding = 'utf8'): TolerantC
     if (trackMatch) {
       flushTrack();
       if (trackMatch[2]!.toUpperCase() === 'AUDIO') {
+        if (tracksInCurrentFile === 0) filesWithTracks += 1;
+        tracksInCurrentFile += 1;
         currentTrack = { trackNumber: Number.parseInt(trackMatch[1]!, 10) };
       }
       continue;
@@ -177,6 +198,8 @@ export function parseTolerantCueText(text: string, encoding = 'utf8'): TolerantC
   }
   flushTrack();
 
+  // 多 FILE 分轨 CUE（如每首歌对应独立音频文件）不能错误绑定到首个 FILE 上
+  if (distinctFiles.size > 1 && filesWithTracks > 1) return null;
   if (tracks.length < 2) return null;
   // 按 index01Frames 校验单调递增，避免损坏乱序 CUE
   for (let i = 1; i < tracks.length; i += 1) {

@@ -861,14 +861,24 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
     }
   }
 
-  async function insertTrackNext(track: TrackSummary, preferredSource?: PlaybackSourcePreference): Promise<void> {
-    if (!playbackCommandsReady()) return
+  async function insertTrackNext(
+    track: TrackSummary,
+    preferredSource?: PlaybackSourcePreference,
+    options?: { silent?: boolean },
+  ): Promise<PlaybackDispatchReceipt> {
+    if (!playbackCommandsReady()) return { status: 'rejected', reason: 'not_ready' }
     clearActionError()
     try {
       applyNeteasePlayback(await api.insertNext(queueItemsForTracks([track], preferredSource)))
-      onToast('将在下一首播放')
+      if (!options?.silent) {
+        onToast('将在下一首播放')
+      }
+      return { status: 'accepted' }
     } catch (error) {
       onError(error)
+      return isSubmissionUnknownPlaybackError(error)
+        ? { status: 'unconfirmed', reason: 'submission_unknown' }
+        : { status: 'rejected', reason: 'error' }
     }
   }
 

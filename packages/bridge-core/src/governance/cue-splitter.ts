@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { LibraryGovernanceCueSplitTrackPlan } from '@music-bridge/contracts';
+import { loadBundledCueConverter, type CueNativeBundle } from '../library/bundled-cue-converter.js';
 
 const PCM_SUBFORMAT_GUID = Buffer.from([
   0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
@@ -261,6 +263,7 @@ export async function validateExistingSplitAudioFile(
   expectedFormat: 'WAV' | 'FLAC',
   expectedDurationMs?: number | undefined,
   signal?: AbortSignal,
+  cueNative?: { root: string; manifestSha256: string } | null,
 ): Promise<ValidatedSplitAudioResult> {
   let stat: fs.Stats;
   try {
@@ -297,8 +300,8 @@ export async function validateExistingSplitAudioFile(
       if (info.totalSamples > 0) {
         durationSec = info.totalSamples / info.sampleRate;
       }
-      // 若内置 ffprobe 可用，额外通过 fd:3 核实流可解析与时长
-      const bins = locateBundledCueFfmpeg();
+      // 若经完整性校验的内置 ffprobe 可用，额外通过 fd:3 核实流可解析与时长
+      const bins = await locateVerifiedBundledCueFfmpeg(cueNative);
       if (bins) {
         try {
           const { stdout } = await spawnFdProcess(
@@ -315,6 +318,7 @@ export async function validateExistingSplitAudioFile(
             ],
             [handle.fd],
             signal,
+            CUE_SPLIT_PROBE_TIMEOUT_MS,
           );
           const parsed = JSON.parse(stdout.toString('utf8')) as {
             streams?: Array<{ sample_rate?: string; channels?: number; duration?: string }>;
@@ -566,21 +570,70 @@ async function splitPcmWavDirectly(
   }
 }
 
-function locateBundledCueFfmpeg(): { ffmpeg: string; ffprobe: string } | null {
+const CUE_SPLIT_PROBE_TIMEOUT_MS = 30_000;
+const CUE_SPLIT_ENCODE_TIMEOUT_MS = 180_000;
+const CUE_SPLIT_MAX_STDIO_BYTES = 16 * 1024 * 1024;
+const verifiedCueBundles = new Map<string, CueNativeBundle>();
+
+async function verifyBundledCueRoot(rootDir: string, expectedManifestSha256?: string): Promise<CueNativeBundle | null> {
+  try {
+    const realRoot = await fsp.realpath(rootDir);
+    const manifestPath = path.join(realRoot, 'manifest.json');
+    const handle = await fsp.open(manifestPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    let manifestBytes: Buffer;
+    try {
+      const st = await handle.stat({ bigint: true });
+      if (!st.isFile() || st.size < 1n || st.size > 64n * 1024n || (st.mode & 0o022n) !== 0n) return null;
+      manifestBytes = await handle.readFile();
+    } finally {
+      await handle.close();
+    }
+    const manifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
+    if (expectedManifestSha256 && expectedManifestSha256 !== manifestSha256) return null;
+    const cacheKey = `${realRoot}:${manifestSha256}`;
+    const cached = verifiedCueBundles.get(cacheKey);
+    if (cached) return cached;
+    const verified = await loadBundledCueConverter(realRoot, manifestSha256);
+    verifiedCueBundles.set(cacheKey, verified);
+    return verified;
+  } catch {
+    return null;
+  }
+}
+
+async function locateVerifiedBundledCueFfmpeg(
+  cueNative?: { root: string; manifestSha256: string } | null,
+): Promise<{ ffmpeg: string; ffprobe: string; bundle: CueNativeBundle } | null> {
+  if (cueNative === null) {
+    // 宿主显式声明内置 cue-ffmpeg 不可用/未校验时保持 fail-closed，禁止回退扫描磁盘路径
+    return null;
+  }
+  if (cueNative) {
+    const bundle = await verifyBundledCueRoot(cueNative.root, cueNative.manifestSha256);
+    if (!bundle) return null;
+    return {
+      ffmpeg: path.join(bundle.root, 'bin', 'ffmpeg'),
+      ffprobe: path.join(bundle.root, 'bin', 'ffprobe'),
+      bundle,
+    };
+  }
   const candidates: string[] = [];
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   if (resourcesPath) {
-    candidates.push(path.join(resourcesPath, 'cue-ffmpeg', 'darwin-arm64', 'bin'));
+    candidates.push(path.join(resourcesPath, 'cue-ffmpeg', 'darwin-arm64'));
   }
   candidates.push(
-    '/Applications/Mousa.app/Contents/Resources/cue-ffmpeg/darwin-arm64/bin',
-    path.resolve(process.cwd(), 'native', 'cue-ffmpeg', 'darwin-arm64', 'bin'),
+    '/Applications/Mousa.app/Contents/Resources/cue-ffmpeg/darwin-arm64',
+    path.resolve(process.cwd(), 'native', 'cue-ffmpeg', 'darwin-arm64'),
   );
-  for (const dir of candidates) {
-    const ffmpeg = path.join(dir, 'ffmpeg');
-    const ffprobe = path.join(dir, 'ffprobe');
-    if (fs.existsSync(ffmpeg) && fs.existsSync(ffprobe)) {
-      return { ffmpeg, ffprobe };
+  for (const rootDir of candidates) {
+    const bundle = await verifyBundledCueRoot(rootDir);
+    if (bundle) {
+      return {
+        ffmpeg: path.join(bundle.root, 'bin', 'ffmpeg'),
+        ffprobe: path.join(bundle.root, 'bin', 'ffprobe'),
+        bundle,
+      };
     }
   }
   return null;
@@ -591,31 +644,86 @@ function spawnFdProcess(
   args: readonly string[],
   fds: readonly number[],
   signal?: AbortSignal,
+  timeoutMs = CUE_SPLIT_ENCODE_TIMEOUT_MS,
 ): Promise<{ stdout: Buffer; stderr: string }> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('分轨任务已取消'));
+  }
   return new Promise((resolve, reject) => {
     const stdio: Array<'ignore' | 'pipe' | number> = ['ignore', 'pipe', 'pipe', ...fds];
-    const child = spawn(binary, [...args], { stdio });
+    const child = spawn(binary, [...args], {
+      shell: false,
+      detached: true,
+      env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+      stdio,
+    });
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
+    let totalBytes = 0;
+    let failure: string | null = null;
+    let settled = false;
 
-    const onAbort = () => {
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    const killGroup = (): void => {
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
+            try { child.kill('SIGKILL'); } catch { /* ignore */ }
+          }
+        }
+      }
     };
+
+    const onAbort = (): void => {
+      failure ??= '分轨任务已取消';
+      killGroup();
+    };
+    const timer = setTimeout(() => {
+      failure ??= `cue-ffmpeg 超过 ${Math.round(timeoutMs / 1000)} 秒超时，已终止进程组`;
+      killGroup();
+    }, timeoutMs);
+    timer.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    child.stdout?.on('data', (chunk: Buffer) => outChunks.push(chunk));
-    child.stderr?.on('data', (chunk: Buffer) => errChunks.push(chunk));
+    const collect = (target: Buffer[], chunk: Buffer): void => {
+      totalBytes += chunk.length;
+      if (totalBytes > CUE_SPLIT_MAX_STDIO_BYTES) {
+        failure ??= 'cue-ffmpeg 输出超出 16 MiB 上限';
+        killGroup();
+        return;
+      }
+      target.push(chunk);
+    };
+    child.stdout?.on('data', (chunk: Buffer) => collect(outChunks, chunk));
+    child.stderr?.on('data', (chunk: Buffer) => collect(errChunks, chunk));
     child.on('error', err => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      killGroup();
       reject(err);
     });
-    child.on('close', code => {
+    child.on('close', (code, stopSignal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      // 确认整个进程组已彻底退出，不留孤儿 ffmpeg 进程
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, 0);
+          killGroup();
+        } catch {
+          // ESRCH: 进程组已完全退出
+        }
+      }
       const stderr = Buffer.concat(errChunks).toString('utf8').trim();
-      if (code === 0) {
+      if (!failure && code === 0 && !stopSignal) {
         resolve({ stdout: Buffer.concat(outChunks), stderr });
       } else {
-        reject(new Error(stderr || `ffmpeg 退出码 ${code}`));
+        reject(new Error(failure || stderr || `ffmpeg 退出码 ${code ?? stopSignal}`));
       }
     });
   });
@@ -627,14 +735,15 @@ async function splitWithBundledCueFfmpeg(
   spec: CueSplitAudioOutputSpec,
   tracks: readonly LibraryGovernanceCueSplitTrackPlan[],
   signal?: AbortSignal,
+  cueNative?: { root: string; manifestSha256: string } | null,
 ): Promise<{
   createdFiles: string[];
   skippedExisting: string[];
   invalidExisting: Array<{ fileName: string; reason: string }>;
 }> {
-  const bins = locateBundledCueFfmpeg();
+  const bins = await locateVerifiedBundledCueFfmpeg(cueNative);
   if (!bins) {
-    throw new Error('未找到内置签名版 cue-ffmpeg 引擎，无法切分非 PCM 整轨文件');
+    throw new Error('未找到经签名与摘要校验通过的内置 cue-ffmpeg 引擎，无法切分非 PCM 整轨文件');
   }
 
   // 1. 通过 fd:3 探测源采样率、声道与位深（不传文件路径给 ffmpeg，严格兼容 --enable-protocol=fd）
@@ -657,6 +766,7 @@ async function splitWithBundledCueFfmpeg(
       ],
       [probeHandle.fd],
       signal,
+      CUE_SPLIT_PROBE_TIMEOUT_MS,
     );
     const parsed = JSON.parse(stdout.toString('utf8')) as {
       streams?: Array<{
@@ -688,7 +798,7 @@ async function splitWithBundledCueFfmpeg(
     if (signal?.aborted) throw new Error('分轨任务已暂停');
     const destPath = path.join(targetDir, track.outputFileName);
     if (fs.existsSync(destPath)) {
-      const check = await validateExistingSplitAudioFile(destPath, spec.outputFormat, track.durationMs, signal);
+      const check = await validateExistingSplitAudioFile(destPath, spec.outputFormat, track.durationMs, signal, cueNative);
       if (check.valid) {
         skippedExisting.push(track.outputFileName);
       } else {
@@ -773,6 +883,7 @@ export async function executeLosslessCueSplit(input: {
   sourceFormat: string;
   tracks: readonly LibraryGovernanceCueSplitTrackPlan[];
   signal?: AbortSignal | undefined;
+  cueNative?: { root: string; manifestSha256: string } | null | undefined;
 }): Promise<{
   outputFormat: 'WAV' | 'FLAC';
   createdFiles: string[];
@@ -796,6 +907,6 @@ export async function executeLosslessCueSplit(input: {
       return { outputFormat: 'WAV', ...direct };
     }
   }
-  const ffRes = await splitWithBundledCueFfmpeg(input.sourcePath, input.targetDir, alignedSpec, input.tracks, input.signal);
+  const ffRes = await splitWithBundledCueFfmpeg(input.sourcePath, input.targetDir, alignedSpec, input.tracks, input.signal, input.cueNative);
   return { outputFormat: alignedSpec.outputFormat, ...ffRes };
 }

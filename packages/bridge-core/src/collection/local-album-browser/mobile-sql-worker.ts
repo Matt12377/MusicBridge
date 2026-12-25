@@ -77,21 +77,29 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
   let closed = false, fatal: Error | undefined, actor: Actor | undefined, active: Job | undefined;
   let sequence = 0, closeFlight: Promise<void> | undefined, reserved = false;
   let preparedRevision: string | undefined;
-  const waiters: Array<{ start(): void; reject(error: unknown): void }> = [];
+  const waiters: Array<{ priority: boolean; start(): void; reject(error: unknown): void }> = [];
   let completedAudit: { actor: Actor; jobId: number; token: object } | undefined;
   let lastOwnerStamp: OwnerAuditStamp | undefined;
   const idle: Array<() => void> = [];
   const notifyIdle = () => { if (!reserved && waiters.length === 0) while (idle.length) idle.shift()!(); };
   const pump = () => { if (!reserved && !closed && !fatal) waiters.shift()?.start(); notifyIdle(); };
-  const reserve = (assertCurrent: () => void): Promise<() => void> => new Promise((resolve, reject) => {
+  const reserve = (assertCurrent: () => void, priority = false): Promise<() => void> => new Promise((resolve, reject) => {
     if (closed || fatal || waiters.length + Number(reserved) >= 32) { reject(fatal ?? fail()); return; }
     let timer: ReturnType<typeof setInterval> | undefined;
     const remove = () => { const index = waiters.indexOf(waiter); if (index >= 0) waiters.splice(index, 1); if (timer) clearInterval(timer); };
     const waiter = {
+      priority,
       start() { remove(); reserved = true; let released = false; resolve(() => { if (released) return; released = true; reserved = false; pump(); }); },
       reject(error: unknown) { remove(); reject(error); notifyIdle(); },
     };
-    waiters.push(waiter);
+    if (priority) {
+      // 交互式单曲解析（如手机今日私藏点播 getTrack）优先于后台全库翻页/封面探测入队，仍严格保持单连接串行与 32 槽上限。
+      const insertAt = waiters.findIndex(entry => !entry.priority);
+      if (insertAt >= 0) waiters.splice(insertAt, 0, waiter);
+      else waiters.push(waiter);
+    } else {
+      waiters.push(waiter);
+    }
     timer = setInterval(() => { try { assertCurrent(); } catch (error) { waiter.reject(error); } }, 25);
     pump();
   });
@@ -198,7 +206,7 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
   }
   async function execute(kind: 'prepare' | 'read', scope: LocalAlbumSqlScope, assertCurrent: () => void, request?: LocalAlbumSqlMobileQuery): Promise<Page | undefined> {
     catalogTraceEvent('owner.sql.admission', 'begin', { count: waiters.length + Number(reserved) });
-    const release = await reserve(assertCurrent);
+    const release = await reserve(assertCurrent, kind === 'read' && !indexDatasetId && request?.trackId !== null && request?.trackId !== undefined);
     let job: Job | undefined;
     let successful = false;
     try {
@@ -251,7 +259,9 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
       if (!actor || mobileSqlFileIdentity(options.databaseFile) !== actor.fileIdentity) throw changed();
       if (kind === 'read' && !job.page) throw fail();
       if (job.queueToken) completedAudit = { actor, jobId: job.id, token: job.queueToken };
-      preparedRevision = scope.revision;
+      // 单曲按 trackId 精确查询会跳过全库 warmQuery（见 worker-entry），不能误将整库分组标为已预热，
+      // 否则后续 listAlbums/listArtists 在后台扫描期间会误判 isPrepared=true。
+      if (kind === 'prepare' || !request?.trackId || indexDatasetId) preparedRevision = scope.revision;
       successful = true;
       catalogTraceEvent('owner.sql.worker', 'ok', { count: job.page?.items.length ?? 0 });
       return job.page as Page | undefined;

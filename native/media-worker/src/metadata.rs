@@ -18,7 +18,26 @@ struct EncodedPicture { bytes: Vec<u8>, mime: &'static str }
 struct Tags { fields: Map<String, Value>, pictures: Vec<EncodedPicture>, picture_count: usize, text_bytes: usize, cover_bytes: usize, items: usize, include_genre: bool }
 fn picture_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
-    else if bytes.starts_with(&[255,216,255]) { Some("image/jpeg") } else { None }
+    else if bytes.starts_with(&[255, 216, 255]) { Some("image/jpeg") }
+    else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" { Some("image/webp") }
+    else { None }
+}
+fn normalize_embedded_picture(data: &[u8]) -> Option<(&'static str, &[u8])> {
+    match picture_mime(data)? {
+        "image/png" => {
+            let end = crate::image_job::validate_png(data).unwrap_or(data.len());
+            Some(("image/png", &data[..end]))
+        }
+        "image/jpeg" => {
+            let end = crate::image_job::validate_jpeg(data).unwrap_or(data.len());
+            Some(("image/jpeg", &data[..end]))
+        }
+        "image/webp" => {
+            let (end, _, _) = crate::image_job::validate_webp(data).ok()?;
+            Some(("image/webp", &data[..end]))
+        }
+        _ => None,
+    }
 }
 // 仅过滤扫描不会消费的附加文本。曲名、专辑、艺人和未知键仍按原字段与总量预算检查。
 fn auxiliary_text(key: &str) -> bool {
@@ -79,38 +98,53 @@ impl Tags {
     }
     fn picture(&mut self, data: &[u8], reader: &mut RemoteReader<'_>, artwork: bool) -> Result<()> {
         if !self.admit_picture(data.len(), reader, artwork)? { return Ok(()); }
-        if let Some(mime) = picture_mime(data) { reader.reserve(data.len())?; self.pictures.push(EncodedPicture { bytes: data.to_vec(), mime }); }
+        if let Some((mime, trimmed)) = normalize_embedded_picture(data) {
+            reader.reserve(trimmed.len())?;
+            self.pictures.push(EncodedPicture { bytes: trimmed.to_vec(), mime });
+        }
         Ok(())
     }
     fn wave_info(&mut self, bytes: &[u8], reader: &mut RemoteReader<'_>) -> Result<()> {
         let mut at = 4usize;
+        let mut raw_entries: Vec<([u8; 4], &[u8])> = Vec::new();
         while at < bytes.len() {
             if bytes[at] == 0 && bytes[at..].iter().all(|b| *b == 0) { break; }
             if bytes.len() - at < 8 { break; }
             let n = formats::le32(bytes, at + 4) as usize;
             let start = at + 8;
             let Some(end) = start.checked_add(n).filter(|end| *end <= bytes.len()) else { break; };
-            if bytes[at..at+4].iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b' ') {
+            if bytes[at..at + 4].iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b' ') {
                 self.items += 1; self.text_bytes = self.text_bytes.saturating_add(n); reader.check()?;
                 if self.items > 16_384 || n > reader.budget.text_field_bytes || self.text_bytes > reader.budget.total_text_bytes { return Err(Failure("BUDGET_EXCEEDED")); }
-                if let Ok(raw) = std::str::from_utf8(&bytes[start..end]) {
-                    let text = raw.trim_matches('\0');
-                    let key = match &bytes[at..at+4] { b"INAM" => Some("title"), b"IART" => Some("artist"), b"IPRD" => Some("album"), b"ICRD" => Some("year"), b"IPRT" | b"ITRK" => Some("track"), b"IGNR" => Some("genre"), _ => None };
-                    if let Some(key) = key {
-                        let value = if key == "year" {
-                            let year: String = text.trim_start().chars().take(4).collect();
-                            if year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit()) { year.parse::<u32>().ok().map(|value| value.to_string()) } else { None }
-                        } else if key == "track" { text.parse::<u32>().ok().map(|value| value.to_string()) }
-                        else { Some(text.to_owned()) };
-                        if let Some(value) = value {
-                            if key == "artist" { self.artist_value(key, &value, reader)?; }
-                            else if key == "genre" { self.genre_value(&value, reader)?; }
-                            else { self.field(key, value, reader)?; }
-                        }
-                    }
-                }
+                let id: [u8; 4] = bytes[at..at + 4].try_into().unwrap();
+                raw_entries.push((id, &bytes[start..end]));
             }
             at = end.checked_add(n % 2).filter(|next| *next <= bytes.len()).unwrap_or(end);
+        }
+        if raw_entries.is_empty() { return Ok(()); }
+        let slices: Vec<&[u8]> = raw_entries.iter().map(|(_, slice)| *slice).collect();
+        let decoded = crate::legacy_encoding::decode_wave_info_fields(&slices);
+        for ((id, raw), text) in raw_entries.into_iter().zip(decoded) {
+            reader.check()?;
+            let key = match &id { b"INAM" => Some("title"), b"IART" => Some("artist"), b"IPRD" => Some("album"), b"ICRD" => Some("year"), b"IPRT" | b"ITRK" => Some("track"), b"IGNR" => Some("genre"), _ => None };
+            if let Some(key) = key {
+                let text = text.trim_matches('\0');
+                let extra = text.len().saturating_sub(raw.len());
+                self.text_bytes = self.text_bytes.saturating_add(extra);
+                if text.len() > reader.budget.text_field_bytes || self.text_bytes > reader.budget.total_text_bytes {
+                    return Err(Failure("BUDGET_EXCEEDED"));
+                }
+                let value = if key == "year" {
+                    let year: String = text.trim_start().chars().take(4).collect();
+                    if year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit()) { year.parse::<u32>().ok().map(|value| value.to_string()) } else { None }
+                } else if key == "track" { text.parse::<u32>().ok().map(|value| value.to_string()) }
+                else { Some(text.to_owned()) };
+                if let Some(value) = value {
+                    if key == "artist" { self.artist_value(key, &value, reader)?; }
+                    else if key == "genre" { self.genre_value(&value, reader)?; }
+                    else { self.field(key, value, reader)?; }
+                }
+            }
         }
         Ok(())
     }
@@ -189,7 +223,7 @@ fn id3_picture(bytes: &[u8], old: bool) -> Result<&[u8]> {
     } else {
         let end = bytes.iter().skip(1).position(|b| *b == 0).map(|n| n + 1).ok_or(Failure("PARSE_FAILED"))?;
         let mime = bytes[1..end].to_ascii_lowercase();
-        if end > 256 || !matches!(mime.as_slice(), b"" | b"image/png" | b"image/jpeg" | b"image/jpg") { return Err(Failure("UNSUPPORTED")); }
+        if end > 256 || !matches!(mime.as_slice(), b"" | b"image/png" | b"image/jpeg" | b"image/jpg" | b"image/webp") { return Err(Failure("UNSUPPORTED")); }
         if bytes.len() <= end + 1 || bytes[end + 1] > 20 { return Err(Failure("PARSE_FAILED")); } end + 2
     };
     let step = if encoding == 1 || encoding == 2 { 2 } else { 1 }; let begin = at;

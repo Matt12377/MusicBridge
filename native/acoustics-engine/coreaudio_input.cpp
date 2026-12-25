@@ -4,10 +4,12 @@
 #include <CoreFoundation/CoreFoundation.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <set>
 #include <sstream>
+#include <thread>
 
 namespace mousa::acoustics {
 namespace {
@@ -87,7 +89,132 @@ size_t nextPow2Ring(size_t n) noexcept {
   return p;
 }
 
+AudioStreamBasicDescription makeFloat32VirtualFormat(const AudioStreamBasicDescription& base,
+                                                     bool nonInterleaved) noexcept {
+  AudioStreamBasicDescription f{};
+  f.mSampleRate = base.mSampleRate;
+  f.mFormatID = kAudioFormatLinearPCM;
+  f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked |
+                   (nonInterleaved ? kAudioFormatFlagIsNonInterleaved : 0U);
+  f.mBitsPerChannel = 32;
+  f.mChannelsPerFrame = std::max<UInt32>(1U, base.mChannelsPerFrame);
+  f.mFramesPerPacket = 1;
+  f.mBytesPerFrame = nonInterleaved ? 4U : (4U * f.mChannelsPerFrame);
+  f.mBytesPerPacket = f.mBytesPerFrame;
+  return f;
+}
+
+// 启动 IOProc 前强制校验/切换目标输入流虚拟格式为 32-bit Float，防止整型 PCM 被按 float* 误读
+bool ensureInputStreamsFloat32(AudioObjectID deviceId,
+                               uint32_t targetChannel,
+                               int32_t refChannel,
+                               std::string& error) {
+  AudioObjectPropertyAddress streamsAddr{
+      kAudioDevicePropertyStreams,
+      kAudioObjectPropertyScopeInput,
+      kAudioObjectPropertyElementMain,
+  };
+  UInt32 sz = 0;
+  if (AudioObjectGetPropertyDataSize(deviceId, &streamsAddr, 0, nullptr, &sz) != noErr ||
+      sz < sizeof(AudioStreamID)) {
+    error = "输入设备没有可用的 CoreAudio 输入流。";
+    return false;
+  }
+  std::vector<AudioStreamID> streams(sz / sizeof(AudioStreamID));
+  if (AudioObjectGetPropertyData(deviceId, &streamsAddr, 0, nullptr, &sz, streams.data()) != noErr ||
+      streams.empty()) {
+    error = "读取输入设备 CoreAudio 流列表失败。";
+    return false;
+  }
+
+  auto validateOrSwitchStream = [&](AudioStreamID stream) -> bool {
+    AudioObjectPropertyAddress virtAddr{
+        kAudioStreamPropertyVirtualFormat,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    AudioStreamBasicDescription virt{};
+    UInt32 vSize = sizeof(virt);
+    if (AudioObjectGetPropertyData(stream, &virtAddr, 0, nullptr, &vSize, &virt) != noErr) {
+      error = "无法读取输入音频流虚拟格式（VirtualFormat）。";
+      return false;
+    }
+    if (isNativeFloat32StreamFormat(virt)) return true;
+
+    // 优先保持原交错方式尝试切换为 32-bit Float，失败则尝试另一种布局
+    const bool origNonInterleaved = (virt.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    const std::array<bool, 2> layouts = {origNonInterleaved, !origNonInterleaved};
+    for (bool nonInterleaved : layouts) {
+      AudioStreamBasicDescription desired = makeFloat32VirtualFormat(virt, nonInterleaved);
+      if (AudioObjectSetPropertyData(stream, &virtAddr, 0, nullptr, sizeof(desired), &desired) == noErr) {
+        for (int attempt = 0; attempt < 8; ++attempt) {
+          AudioStreamBasicDescription check{};
+          UInt32 cSize = sizeof(check);
+          if (AudioObjectGetPropertyData(stream, &virtAddr, 0, nullptr, &cSize, &check) == noErr &&
+              isNativeFloat32StreamFormat(check)) {
+            return true;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+      }
+    }
+    error = "输入音频流虚拟格式不是 32-bit Float 且无法切换，已拒绝启动以避免 PCM 误解析。";
+    return false;
+  };
+
+  size_t validatedCount = 0;
+  for (AudioStreamID stream : streams) {
+    AudioObjectPropertyAddress startChAddr{
+        kAudioStreamPropertyStartingChannel,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    AudioObjectPropertyAddress virtAddr{
+        kAudioStreamPropertyVirtualFormat,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    UInt32 startCh1Based = 0;
+    UInt32 scSize = sizeof(startCh1Based);
+    AudioStreamBasicDescription virt{};
+    UInt32 vSize = sizeof(virt);
+    bool needed = true;
+    if (AudioObjectGetPropertyData(stream, &startChAddr, 0, nullptr, &scSize, &startCh1Based) == noErr &&
+        startCh1Based >= 1 &&
+        AudioObjectGetPropertyData(stream, &virtAddr, 0, nullptr, &vSize, &virt) == noErr &&
+        virt.mChannelsPerFrame > 0) {
+      const uint32_t beginCh = startCh1Based - 1;
+      const uint32_t endCh = beginCh + virt.mChannelsPerFrame;
+      const bool coversMain = (targetChannel >= beginCh && targetChannel < endCh);
+      const bool coversRef = (refChannel >= 0 && static_cast<uint32_t>(refChannel) >= beginCh &&
+                              static_cast<uint32_t>(refChannel) < endCh);
+      needed = coversMain || coversRef;
+    }
+    if (!needed) continue;
+    if (!validateOrSwitchStream(stream)) return false;
+    ++validatedCount;
+  }
+
+  // 若未能按通道范围匹配到流，兜底校验全部输入流
+  if (validatedCount == 0) {
+    for (AudioStreamID stream : streams) {
+      if (!validateOrSwitchStream(stream)) return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
+
+bool isNativeFloat32StreamFormat(const AudioStreamBasicDescription& fmt) noexcept {
+  if (fmt.mFormatID != kAudioFormatLinearPCM) return false;
+  if ((fmt.mFormatFlags & kAudioFormatFlagIsFloat) == 0) return false;
+  if ((fmt.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0) return false;
+  if (fmt.mBitsPerChannel != 32 || fmt.mChannelsPerFrame == 0) return false;
+  const bool nonInterleaved = (fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+  const uint32_t expectedBytesPerFrame = nonInterleaved ? 4U : (4U * fmt.mChannelsPerFrame);
+  return fmt.mBytesPerFrame == expectedBytesPerFrame;
+}
 
 std::vector<InputDeviceInfo> enumerateCoreAudioInputDevices() {
   std::vector<InputDeviceInfo> out;
@@ -290,6 +417,12 @@ bool CoreAudioInputCapture::openAndStart(const std::string& deviceUid,
   clippedSamples_.store(0, std::memory_order_release);
   peakAbs_.store(0.0, std::memory_order_release);
   lastSampleTime_ = -1.0;
+
+  // 启动 IOProc 前校验/切换输入流为 32-bit Float，禁止整型 PCM 按 float* 误解析
+  if (!ensureInputStreamsFloat32(deviceId_, targetChannel_, refChannel_, error)) {
+    deviceId_ = kAudioObjectUnknown;
+    return false;
+  }
 
   if (AudioDeviceCreateIOProcID(deviceId_, &CoreAudioInputCapture::ioProc, this, &procId_) != noErr || !procId_) {
     error = "创建 CoreAudio 输入 IOProc 失败（请检查 macOS 麦克风权限）。";

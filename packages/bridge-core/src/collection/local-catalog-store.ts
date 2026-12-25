@@ -48,6 +48,7 @@ import type { LocalAlbumSqlScope, LocalAlbumLyricsInventory, LocalAlbumLibraryOr
 import { LocalAlbumReadError, localEditionAlbumKey } from './local-album-browser/grouping.js';
 import { isLocalAlbumBackgroundCandidateQuery, type LocalAlbumBackgroundCandidateQuery } from './local-album-browser/artwork-background-candidates.js';
 import { readLocalAlbumScanState, readLocalAlbumScanStateProjected, readLocalAlbumCueSnapshot, isScanCommittedBatch, isScanFileState } from './local-scan-store.js';
+import { captureScanOriginCatalogLedgerWrite } from './local-scan-origin-index.js';
 import type { LocalWorkbenchMetadataProvenanceFact } from './local-library-workbench/read-service.js';
 import { MobileServiceError } from '../mobile/types.js';
 import path from 'node:path';
@@ -1727,6 +1728,8 @@ export function createLocalCatalogStore(access: Access) {
         const previousWorkbench=operation==='relink-root'&&workbenchIdentity?workbenchProjectionFor(db):undefined;
         rollbackWorkbench=previousWorkbench;
         const beforeRelinkRoot=previousWorkbench?root(db,String(request.rootId)):undefined;
+        const originWrite = !previousWorkbench && (operation === 'override-metadata' || operation === 'create-edition' || operation === 'link-edition-track')
+          ? captureScanOriginCatalogLedgerWrite(db) : undefined;
         const candidate = mutate(db, certificateFor(db), operation, request, apply);
         if (candidate.changed) {
           access.beforeCommit?.(`local-catalog:${operation}`);
@@ -1740,7 +1743,9 @@ export function createLocalCatalogStore(access: Access) {
           if(rows){appendWorkbenchRows(db,prepared,rows,'local-library-management:root-relink',undefined,candidate.certificate);return candidate.result;}
         }
         access.beforeLocalFactsCommit?.();
-        commitLocalFacts(db,access.onLocalFactsFatal); publishCatalogAudit(db, candidate.certificate); return candidate.result;
+        commitLocalFacts(db,access.onLocalFactsFatal); publishCatalogAudit(db, candidate.certificate);
+        if (candidate.changed) originWrite?.publish(2);
+        return candidate.result;
       } catch (error) { if(rollbackWorkbench&&db.isTransaction)workbenchAudits.set(db,rollbackWorkbench);rollbackLocalFacts(db,error,access.onLocalFactsFatal); }
     });
   }
@@ -1890,6 +1895,7 @@ export function createLocalCatalogStore(access: Access) {
   }
   function appendWorkbenchRows(db:DatabaseSync,previous:WorkbenchAudit,rows:readonly Record<string,string>[],action:string,captureWrite?:LocalAlbumCaptureWrite,rootRelinkCertificate?:AuditCertificate):void{
     const originalCertificate=certificateFor(db),certificate=rootRelinkCertificate??originalCertificate,candidate=copyWorkbenchAudit(previous),before=Number(db.prepare('SELECT total_changes() n').get()!.n)
+    const originWrite=!rootRelinkCertificate&&rows.length>0?captureScanOriginCatalogLedgerWrite(db):undefined
     const counts=new Map(certificate.rows);let bytes=certificate.bytes
     for(const row of rows){
       if(Object.values(row).reduce((n,s)=>n+Buffer.byteLength(s),0)>maxRowTextBytes||db.prepare('SELECT 1 FROM local_catalog_ledger WHERE command_id=?').get(row.command_id!))throw new LocalLyricsError('CONFLICT')
@@ -1910,7 +1916,7 @@ export function createLocalCatalogStore(access: Access) {
     workbenchIdentity!.assertCurrent();access.beforeLocalFactsCommit?.();captureWrite?.approve(rows);commitLocalFacts(db,access.onLocalFactsFatal)
     candidate.highWater=Number(db.prepare('SELECT coalesce(max(rowid),0) n FROM local_catalog_ledger').get()!.n)
     publishCatalogAudit(db,{rows:counts,bytes,dataVersion:certificate.dataVersion});workbenchAudits.set(db,candidate)
-    captureWrite?.publish()
+    captureWrite?.publish();originWrite?.publish(rows.length)
   }
   function cueOutputRead(identity:DatasetIdentity,commandId:string):{record:LocalCueOutputRecord;ledgerSequence:string}|null{
     assertWorkbenchIdentity(identity);if(!dto.isCollectionId(commandId))throw new LocalLyricsError('INVALID')

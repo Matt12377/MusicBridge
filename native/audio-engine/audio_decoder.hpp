@@ -129,8 +129,10 @@ class AudioDecoder {
   AudioDecoder& operator=(const AudioDecoder&) = delete;
 
   bool openLoopbackUrl(const std::string& url, const std::string& formatHint, std::string& error,
-                       const std::string& localFilePath = {}, const std::string& ffmpegPath = {});
-  bool openLocalFile(const std::string& filePath, std::string& error, const std::string& ffmpegPath = {});
+                       const std::string& localFilePath = {}, const std::string& ffmpegPath = {},
+                       uint64_t initialStartMs = 0);
+  bool openLocalFile(const std::string& filePath, std::string& error, const std::string& ffmpegPath = {},
+                     uint64_t initialStartMs = 0);
   void setSegmentBounds(uint64_t startMs, uint64_t endMs);
   void close();
   void cancel();
@@ -150,11 +152,15 @@ class AudioDecoder {
 
   // Test helper: design & expose DSD 2-stage decimator for verification.
   static std::vector<double> buildKaiserLowpass(size_t taps, double normalizedCutoff, double beta);
+  // 解析 ALAC / AudioToolbox mFormatFlags 与 FLAC STREAMINFO 原始位深（供单元测试与解码路径复用）
+  static uint32_t bitsPerSampleFromAlacFlags(uint32_t formatFlags) noexcept;
+  static uint32_t parseFlacStreamInfoBitsPerSample(RandomAccessReader& reader) noexcept;
 
  private:
   bool openFromReader(std::unique_ptr<RandomAccessReader> reader, const std::string& formatHint, std::string& error);
   bool openFfmpegPipe(const std::string& filePath, const std::string& ffmpegPath, uint64_t startMs, std::string& error);
   void closeFfmpegPipe();
+  void drainCancelPipe() noexcept;
   bool tryOpenDsf(std::string& error);
   bool tryOpenDff(std::string& error);
   bool openAudioToolbox(const std::string& formatHint, std::string& error);
@@ -183,9 +189,14 @@ class AudioDecoder {
   // Ffmpeg read-only memory pipe (for APE / WV / OGG / OPUS)
   std::string ffmpegPath_;
   std::string ffmpegFilePath_;
-  int ffmpegPipeFd_ = -1;
-  pid_t ffmpegPid_ = -1;
+  std::mutex ffmpegProcMutex_;
+  std::atomic<int> ffmpegPipeFd_{-1};
+  std::atomic<pid_t> ffmpegPid_{-1};
   std::atomic<bool> ffmpegCancelled_{false};
+  int cancelPipeReadFd_ = -1;
+  int cancelPipeWriteFd_ = -1;
+  uint64_t ffmpegOpenedAtMs_ = 0;
+  bool ffmpegHasReadData_ = false;
 
   // Native DSF / DFF state
   int64_t dsdDataOffset_ = 0;

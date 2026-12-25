@@ -89,11 +89,17 @@ function isDspProcessingNeeded(config: AudioDspConfig, levelingDb: number, hasIr
   return peqActive || loudActive || convActive || levelActive || volActive || manualHeadroomActive || rateCapActive;
 }
 
-function requiresDecodedStream(request: RoonPlayRequest, formatHint: string): boolean {
-  // CUE segments or APE/WV/OGG/OPUS MUST be decoded into 24-bit WAV rather than raw whole-disc passthrough!
+function requiresDecodedStream(
+  request: RoonPlayRequest,
+  formatHint: string,
+  device?: Pick<DiscoveredUpnpRenderer, 'supportsDsd'>,
+): boolean {
+  // CUE 分段、APE/WV/OGG/OPUS，以及目标网播不支持原生 DSD 时的 DSF/DFF 均必须经无损解码流输出，避免直通失败。
   if ((request.segmentStartMs ?? 0) > 0 || (request.segmentEndMs ?? 0) > 0) return true;
   const lower = formatHint.toLowerCase().replace(/^\./u, '');
-  return lower === 'ape' || lower === 'wv' || lower === 'ogg' || lower === 'opus';
+  if (lower === 'ape' || lower === 'wv' || lower === 'ogg' || lower === 'opus') return true;
+  if ((lower === 'dsf' || lower === 'dff' || lower === 'dsd') && device && !device.supportsDsd) return true;
+  return false;
 }
 
 function isUpnpTrackUriMatch(observedUri: string | undefined, expectedUrl: string): boolean {
@@ -354,10 +360,11 @@ export class UpnpOutputAdapter implements RoonPort {
     this.activeSourceTruePeakDb = sourceTruePeakDb;
 
     const formatHint = this.resolveFormatHint(this.activeRequest);
+    const activeDevice = this.selectedZoneId ? this.devices.find((d) => this.zoneIdForUdn(d.udn) === this.selectedZoneId) : undefined;
     const wantDspStream =
       !this.activeRequest.forcePassthrough &&
       this.engine.isAvailable() &&
-      (requiresDecodedStream(this.activeRequest, formatHint) ||
+      (requiresDecodedStream(this.activeRequest, formatHint, activeDevice) ||
         isDspProcessingNeeded(config, levelingDb, irPath !== null));
     const wantFullCache = config.output.upnpStreamingMode === 'full_cache';
     const nextDspFingerprint = JSON.stringify(
@@ -454,7 +461,7 @@ export class UpnpOutputAdapter implements RoonPort {
       const nextTruePeakDb = nextLevelingInfo.sourceTruePeakDb ?? staged.sourceTruePeakDb;
       const nextWantDsp =
         this.engine.isAvailable() &&
-        (requiresDecodedStream(staged.request, nextHint) ||
+        (requiresDecodedStream(staged.request, nextHint, activeDevice) ||
           isDspProcessingNeeded(config, nextLevelingDb, irPath !== null));
       if (nextWantDsp === staged.useDspStream) {
         if (nextWantDsp) {
@@ -734,7 +741,7 @@ export class UpnpOutputAdapter implements RoonPort {
     const useDspStream =
       !request.forcePassthrough &&
       this.engine.isAvailable() &&
-      (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
+      (requiresDecodedStream(request, formatHint, device) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
     const useFullCache = config.output.upnpStreamingMode === 'full_cache';
     const nextDspFingerprint = JSON.stringify(
       serializeDspForNative(config, levelingDb, irPath, sourceTruePeakDb),
@@ -761,6 +768,9 @@ export class UpnpOutputAdapter implements RoonPort {
       formatHint,
       mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
       ...(totalDur !== undefined ? { durationMs: totalDur } : {}),
+      ...((request.segmentStartMs ?? 0) > 0 || (request.segmentEndMs ?? 0) > 0
+        ? { durationIsSegment: true, ...(request.segmentStartMs !== undefined ? { segmentOriginMs: request.segmentStartMs } : {}) }
+        : {}),
       ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
       ...(ffmpegPath ? { ffmpegPath } : {}),
       ...(baseStartMs > 0 ? { startPositionMs: baseStartMs } : {}),
@@ -910,7 +920,7 @@ export class UpnpOutputAdapter implements RoonPort {
     const useDspStream =
       !request.forcePassthrough &&
       this.engine.isAvailable() &&
-      (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
+      (requiresDecodedStream(request, formatHint, device) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
     this.activeUseDspStream = useDspStream;
     this.activeUseFullCache = config.output.upnpStreamingMode === 'full_cache';
     this.activeDspFingerprint = JSON.stringify(
@@ -927,6 +937,9 @@ export class UpnpOutputAdapter implements RoonPort {
       formatHint,
       mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
       ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
+      ...((request.segmentStartMs ?? 0) > 0 || (request.segmentEndMs ?? 0) > 0
+        ? { durationIsSegment: true, ...(request.segmentStartMs !== undefined ? { segmentOriginMs: request.segmentStartMs } : {}) }
+        : {}),
       ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
       ...(ffmpegPath ? { ffmpegPath } : {}),
       ...(request.segmentStartMs !== undefined && request.segmentStartMs > 0 ? { startPositionMs: request.segmentStartMs } : {}),
@@ -1044,7 +1057,7 @@ export class UpnpOutputAdapter implements RoonPort {
     const useDspStream =
       !request.forcePassthrough &&
       this.engine.isAvailable() &&
-      (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
+      (requiresDecodedStream(request, formatHint, device) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
 
     // Prevent single-daemon DSP stream collision:
     // - In realtime_tune mode, Track A holds mousa-audio-engine open for the whole song; if Aurender N200
@@ -1080,6 +1093,9 @@ export class UpnpOutputAdapter implements RoonPort {
       formatHint,
       mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
       ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
+      ...((request.segmentStartMs ?? 0) > 0 || (request.segmentEndMs ?? 0) > 0
+        ? { durationIsSegment: true, ...(request.segmentStartMs !== undefined ? { segmentOriginMs: request.segmentStartMs } : {}) }
+        : {}),
       ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
       ...(ffmpegPath ? { ffmpegPath } : {}),
       ...(request.segmentStartMs !== undefined && request.segmentStartMs > 0 ? { startPositionMs: request.segmentStartMs } : {}),

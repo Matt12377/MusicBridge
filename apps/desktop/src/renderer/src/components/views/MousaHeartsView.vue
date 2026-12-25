@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, inject } from 'vue'
 import type {
+  MousaHeartbeatMode,
+  MousaHeartbeatSessionBatch,
   MousaHeartPlaylistEntry,
   MousaHeartPlaylistPage,
   MousaHeartSourceKind,
@@ -20,6 +22,10 @@ const props = defineProps<{
   error?: string | null
   sourceFilter: MousaHeartSourceKind | 'all'
   query: string
+  heartbeatSession?: MousaHeartbeatSessionBatch | null
+  heartbeatLoading?: boolean
+  heartbeatMode?: MousaHeartbeatMode
+  heartbeatLocalOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -30,6 +36,10 @@ const emit = defineEmits<{
   'open-daily35': []
   play: [recording: MousaRecordingSummary]
   'play-all': [shuffle: boolean]
+  'start-heartbeat': [recording?: MousaRecordingSummary]
+  'change-heartbeat-mode': [mode: MousaHeartbeatMode]
+  'toggle-heartbeat-local-only': [localOnly: boolean]
+  'stop-heartbeat': []
   'open-album': [recording: MousaRecordingSummary]
   'unheart-source': [entry: MousaHeartPlaylistEntry, sourceKind: MousaHeartSourceKind, sourceEntityId: string]
   'load-more': []
@@ -101,10 +111,47 @@ function formatDuration(durationMs: number | undefined): string {
           <button type="button" class="primary-button" :disabled="!props.page.items.length" @click="emit('play-all', false)">
             <i class="bi bi-play-fill" aria-hidden="true"></i> 播放
           </button>
+          <button
+            type="button"
+            class="secondary-button mousa-pill-btn mousa-heartbeat-btn"
+            :class="{ 'is-heartbeat-active': Boolean(props.heartbeatSession) }"
+            :disabled="!props.page.items.length || props.heartbeatLoading"
+            title="以红心为情绪锚点，穿插同氛围红心与未红心惊喜（本地无损优先）"
+            @click="emit('start-heartbeat')"
+          >
+            <i class="bi bi-heart-pulse-fill" aria-hidden="true"></i>
+            {{ props.heartbeatLoading ? '正在编排心动…' : '心动模式' }}
+          </button>
           <button type="button" class="secondary-button mousa-pill-btn" @click="emit('open-daily35')">
             <i class="bi bi-stars" aria-hidden="true"></i> 今日私藏
           </button>
         </div>
+      </div>
+    </div>
+
+    <div v-if="props.heartbeatSession" class="mousa-heartbeat-bar" role="status">
+      <div class="mousa-heartbeat-bar-info">
+        <i class="bi bi-heart-pulse-fill mousa-heartbeat-pulse" aria-hidden="true"></i>
+        <strong>心动电台进行中</strong>
+        <span class="mousa-heartbeat-meta">
+          起点《{{ props.heartbeatSession.anchor.recording.title }}》· 本地无损 {{ Math.round(props.heartbeatSession.localMatchRate * 100) }}%
+        </span>
+      </div>
+      <div class="mousa-heartbeat-controls">
+        <div class="mousa-hb-seg" role="group" aria-label="心动探索比例">
+          <button type="button" class="mousa-hb-seg-btn" :class="{ 'is-active': (props.heartbeatMode ?? 'balanced') === 'familiar' }" @click="emit('change-heartbeat-mode', 'familiar')">偏熟悉</button>
+          <button type="button" class="mousa-hb-seg-btn" :class="{ 'is-active': (props.heartbeatMode ?? 'balanced') === 'balanced' }" @click="emit('change-heartbeat-mode', 'balanced')">均衡</button>
+          <button type="button" class="mousa-hb-seg-btn" :class="{ 'is-active': (props.heartbeatMode ?? 'balanced') === 'discovery' }" @click="emit('change-heartbeat-mode', 'discovery')">偏探索</button>
+        </div>
+        <button
+          type="button"
+          class="mousa-hb-toggle"
+          :class="{ 'is-active': Boolean(props.heartbeatLocalOnly) }"
+          @click="emit('toggle-heartbeat-local-only', !props.heartbeatLocalOnly)"
+        >
+          {{ props.heartbeatLocalOnly ? '仅本地无损' : '本地优先' }}
+        </button>
+        <button type="button" class="mousa-hb-exit" title="退出心动模式" @click="emit('stop-heartbeat')">退出</button>
       </div>
     </div>
 
@@ -188,6 +235,16 @@ function formatDuration(durationMs: number | undefined): string {
             <i class="bi bi-play-fill" aria-hidden="true"></i>
           </button>
           <button
+            type="button"
+            class="mousa-icon-btn mousa-icon-heartbeat"
+            aria-label="以此歌开启心动模式"
+            title="以此歌开启心动模式"
+            :disabled="props.heartbeatLoading"
+            @click.stop="emit('start-heartbeat', entry.recording)"
+          >
+            <i class="bi bi-heart-pulse" aria-hidden="true"></i>
+          </button>
+          <button
             v-if="canOpenRecordingAlbum(entry.recording)"
             type="button"
             class="mousa-icon-btn"
@@ -237,8 +294,8 @@ function formatDuration(durationMs: number | undefined): string {
 .mousa-chip-count { opacity: 0.7; font-size: 11px; font-variant-numeric: tabular-nums; }
 .mousa-inline-search { height: 30px; min-width: 200px; max-width: 260px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.12); background: rgba(255, 255, 255, 0.05); color: inherit; font-size: 12.5px; }
 .mousa-track-list { width: 100%; min-width: 0; }
-.mousa-track-header { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(110px, 0.85fr) minmax(110px, 0.8fr) 52px 136px; gap: 12px; height: 30px; padding: 0 10px; align-items: center; border-bottom: 1px solid rgba(255, 255, 255, 0.08); font-size: 11.5px; opacity: 0.55; }
-.mousa-track-row { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(110px, 0.85fr) minmax(110px, 0.8fr) 52px 136px; gap: 12px; height: 54px; padding: 0 10px; align-items: center; border-radius: 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.055); transition: background-color 120ms ease; }
+.mousa-track-header { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(110px, 0.85fr) minmax(110px, 0.8fr) 52px 168px; gap: 12px; height: 30px; padding: 0 10px; align-items: center; border-bottom: 1px solid rgba(255, 255, 255, 0.08); font-size: 11.5px; opacity: 0.55; }
+.mousa-track-row { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(110px, 0.85fr) minmax(110px, 0.8fr) 52px 168px; gap: 12px; height: 54px; padding: 0 10px; align-items: center; border-radius: 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.055); transition: background-color 120ms ease; }
 .mousa-track-row:hover, .mousa-track-row:focus-within { background: rgba(255, 255, 255, 0.06); }
 .mousa-track-song { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .mousa-track-art { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 6px; overflow: hidden; background: rgba(128, 128, 128, 0.14); }
@@ -257,5 +314,17 @@ function formatDuration(durationMs: number | undefined): string {
 .mousa-icon-btn { width: 30px; height: 30px; border: 0; border-radius: 999px; background: transparent; color: inherit; display: grid; place-items: center; cursor: pointer; opacity: 0.72; }
 .mousa-icon-btn:hover { background: rgba(255, 255, 255, 0.1); opacity: 1; }
 .mousa-icon-btn.is-hearted { color: #fa2d48; opacity: 1; }
+.mousa-icon-heartbeat:hover { color: #fa2d48; }
+.mousa-heartbeat-btn.is-heartbeat-active { background: rgba(250, 45, 72, 0.2); border-color: rgba(250, 45, 72, 0.55); color: #ff5670; }
+.mousa-heartbeat-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; margin: 0 0 14px; padding: 10px 14px; border-radius: 10px; border: 1px solid rgba(250, 45, 72, 0.28); background: rgba(250, 45, 72, 0.08); font-size: 12.5px; }
+.mousa-heartbeat-bar-info { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mousa-heartbeat-pulse { color: #fa2d48; }
+.mousa-heartbeat-meta { opacity: 0.78; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mousa-heartbeat-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mousa-hb-seg { display: inline-flex; padding: 2px; border-radius: 999px; background: rgba(128, 128, 128, 0.16); }
+.mousa-hb-seg-btn { border: 0; background: transparent; color: inherit; font-size: 11.5px; padding: 3px 9px; border-radius: 999px; cursor: pointer; opacity: 0.72; }
+.mousa-hb-seg-btn.is-active { background: rgba(250, 45, 72, 0.24); color: #ff5c74; opacity: 1; font-weight: 600; }
+.mousa-hb-toggle, .mousa-hb-exit { border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(255, 255, 255, 0.05); color: inherit; font-size: 11.5px; padding: 4px 10px; border-radius: 999px; cursor: pointer; }
+.mousa-hb-toggle.is-active { border-color: rgba(52, 211, 153, 0.55); background: rgba(52, 211, 153, 0.16); color: #34d399; }
 .mousa-load-more { display: flex; justify-content: center; padding: 16px 0; }
 </style>

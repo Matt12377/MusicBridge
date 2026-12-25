@@ -363,10 +363,11 @@ void MasteringResampler64::flush(std::vector<double>& outL, std::vector<double>&
 
 double estimateIrMaxGainDb(const WavIrData& ir) {
   if (ir.ll.empty()) return 0.0;
-  // Evaluate frequency-domain peak magnitude via power-of-2 vDSP real FFT over the full IR (up to 65536 pts)
+  // 使用 2 的幂实数 vDSP FFT 评估完整 IR 频域峰值（上限提升至 1,048,576 点，避免长高采样率房间 IR 被 65536 截断）
   auto singlePeak = [](const std::vector<double>& x) -> double {
+    constexpr size_t kMaxFftSize = 1U << 20; // 1,048,576 点（192 kHz 下覆盖 ~5.46 秒）
     size_t n = 1024;
-    while (n < x.size() && n < 65536) n <<= 1;
+    while (n < x.size() && n < kMaxFftSize) n <<= 1;
     const vDSP_Length log2n = static_cast<vDSP_Length>(std::llround(std::log2(static_cast<double>(n))));
     FFTSetupD setup = vDSP_create_fftsetupD(log2n, kFFTRadix2);
     if (!setup) return 1.0;
@@ -899,12 +900,14 @@ double DspPipeline64::computeAutoHeadroomDb(const DspConfig& config, uint32_t sa
                                : 0.0;
   // Factor in software volume attenuation already providing headroom (prevents double attenuation in VolumeDynamic mode!)
   const double swVolAtten = std::max(0.0, -std::clamp(config.softwareVolumeDb, -80.0, 0.0));
+  // 房间校正开启时建链强制跳过音量平衡（appliedLevelingDb = 0），不得把未生效的负值 leveling 抵扣进余量预算
+  const double effectiveLevelingDb = config.roomCorrection.enabled ? 0.0 : config.volumeLevelingGainDb;
   constexpr double kSafetyMarginDb = 1.0; // Unified with UI 1 dB True Peak headroom contract
 
   if (config.hasSourceTruePeak) {
     // Joint True Peak budget: sourceTruePeak + approved leveling + downstream filter/conv boost - software attenuation
     const double projectedPeakDb =
-        config.sourceTruePeakDb + config.volumeLevelingGainDb + maxBoostDb + convBoost - swVolAtten;
+        config.sourceTruePeakDb + effectiveLevelingDb + maxBoostDb + convBoost - swVolAtten;
     const double excessDb = projectedPeakDb - (-kSafetyMarginDb);
     if (excessDb <= 0.05) return 0.0;
     // Audit D04: Never silently clip valid multi-band PEQ stacks (up to 16 bands * +18 dB = +288 dB).
@@ -914,7 +917,7 @@ double DspPipeline64::computeAutoHeadroomDb(const DspConfig& config, uint32_t sa
   // Without explicit sourceTruePeakDb, positive volumeLevelingGainDb has ALREADY been True-Peak-clamped
   // by LoudnessStore to stay within -1 dBTP, so do NOT cancel it out — only protect against downstream
   // PEQ/Loudness/Convolution boosts (and credit negative leveling attenuation as free headroom).
-  const double levelingAtten = std::max(0.0, -config.volumeLevelingGainDb);
+  const double levelingAtten = std::max(0.0, -effectiveLevelingDb);
   const double totalPositive = maxBoostDb + convBoost - swVolAtten - levelingAtten;
   if (totalPositive <= 0.05) return 0.0;
   return -std::min(320.0, totalPositive + kSafetyMarginDb);
@@ -1086,6 +1089,7 @@ void DspPipeline64::prepare(uint32_t sampleRateHz) {
 
   std::lock_guard<std::mutex> lock(mutex_);
   sampleRateHz_ = clampedSr;
+  prepared_ = true;
   if (needIr) {
     if (built.convolver) {
       convolver_ = std::move(built.convolver);
@@ -1121,6 +1125,11 @@ void DspPipeline64::prepare(uint32_t sampleRateHz) {
   pathXfadeRem_ = 0;
   currentPreGainDb_ = current_.preGainDb;
   currentPostVolDb_ = current_.postVolumeDb;
+}
+
+bool DspPipeline64::isPreparedForSampleRate(uint32_t sampleRateHz) const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return prepared_ && sampleRateHz_ == std::clamp(sampleRateHz, 8000U, 768000U);
 }
 
 void DspPipeline64::updateConfig(const DspConfig& config) {
@@ -1279,6 +1288,18 @@ size_t DspPipeline64::latencyFrames() const noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!current_.pureDirect && current_.convolutionActive && convolver_ && convolver_->active()) {
     return PartitionedConvolver64::kBlockSize;
+  }
+  return 0;
+}
+
+size_t DspPipeline64::tailDrainFrames() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!current_.pureDirect && current_.convolutionActive && convolver_ && convolver_->active()) {
+    // 冲刷固定块延迟 + IR 尾音（最长不超过 3 秒，防止超长 IR 拖延正常结束）
+    const size_t fullTail = PartitionedConvolver64::kBlockSize + convolver_->tailFrames();
+    const size_t maxDrain = std::max<size_t>(PartitionedConvolver64::kBlockSize,
+                                             static_cast<size_t>(sampleRateHz_) * 3ULL);
+    return std::min(fullTail, maxDrain);
   }
   return 0;
 }

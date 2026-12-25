@@ -49,6 +49,32 @@ inline double shapeVinylStage(double z, double d) noexcept {
   return y / (1.0 + 0.02 * d);
 }
 
+inline double shapeTubeLinearGain(double d) noexcept {
+  return 1.0 / (1.0 + 0.04 * d);
+}
+
+inline double shapeTubeDelta(double z, double d) noexcept {
+  return shapeTube(z, d) - z * shapeTubeLinearGain(d);
+}
+
+inline double shapeTapeLinearGain(double d) noexcept {
+  const double k = 1.0 + 1.35 * d;
+  const double refArg = k * 0.45;
+  return refArg / std::max(1e-6, std::tanh(refArg));
+}
+
+inline double shapeTapeDelta(double z, double d) noexcept {
+  return shapeTape(z, d) - z * shapeTapeLinearGain(d);
+}
+
+inline double shapeVinylLinearGain(double d) noexcept {
+  return 1.0 / (1.0 + 0.02 * d);
+}
+
+inline double shapeVinylDelta(double z, double d) noexcept {
+  return shapeVinylStage(z, d) - z * shapeVinylLinearGain(d);
+}
+
 inline double shapeAirHarmonics(double n) noexcept {
   const double c = clampDouble(n, -2.4, 2.4);
   const double h2 = 0.50 * c * c;
@@ -533,22 +559,45 @@ void ProToneDsp64::processStereoFrame(Chain& c, double inL, double inR, double& 
     const double driveGain = clampDouble(0.45 / clampDouble(rms, 0.04, 0.55), 0.65, 3.8);
     const double invDrive = 1.0 / driveGain;
 
-    const double midL = 0.5 * (c.analogPrevX[0] + xL);
-    const double midR = 0.5 * (c.analogPrevX[1] + xR);
-    c.analogPrevX[0] = xL;
-    c.analogPrevX[1] = xR;
+    const double linGain = (c.analogMode == 1)
+                               ? shapeTubeLinearGain(d)
+                               : ((c.analogMode == 2) ? shapeTapeLinearGain(d) : shapeVinylLinearGain(d));
+    auto evalAnalogDelta = [&](double z) noexcept -> double {
+      if (c.analogMode == 1) return shapeTubeDelta(z, d);
+      if (c.analogMode == 2) return shapeTapeDelta(z, d);
+      return shapeVinylDelta(z, d);
+    };
 
-    double sL = 0.0, sR = 0.0;
-    if (c.analogMode == 1) {
-      sL = 0.5 * (shapeTube(midL * driveGain, d) + shapeTube(xL * driveGain, d)) * invDrive;
-      sR = 0.5 * (shapeTube(midR * driveGain, d) + shapeTube(xR * driveGain, d)) * invDrive;
-    } else if (c.analogMode == 2) {
-      sL = 0.5 * (shapeTape(midL * driveGain, d) + shapeTape(xL * driveGain, d)) * invDrive;
-      sR = 0.5 * (shapeTape(midR * driveGain, d) + shapeTape(xR * driveGain, d)) * invDrive;
-    } else {
-      sL = 0.5 * (shapeVinylStage(midL * driveGain, d) + shapeVinylStage(xL * driveGain, d)) * invDrive;
-      sR = 0.5 * (shapeVinylStage(midR * driveGain, d) + shapeVinylStage(xR * driveGain, d)) * invDrive;
+    // 仅对纯非线性谐波增量 delta(z) = f(z) - g_lin*z 执行 2x 半带抗混叠（4 点拉格朗日中点 + 7 抽头半带抽取），
+    // 线性干声 g_lin * x[n-3] 零滚降直通（20 kHz @ 44.1 kHz 保持 0.0 dB 平直响应且与谐波严格同相）
+    double inCh[2] = {xL, xR};
+    double sOut[2] = {0.0, 0.0};
+    for (int ch = 0; ch < 2; ++ch) {
+      const double xm3 = c.analogX[ch][0];
+      const double xm2 = c.analogX[ch][1];
+      const double xm1 = c.analogX[ch][2];
+      const double x0 = inCh[ch];
+      c.analogX[ch][0] = xm2;
+      c.analogX[ch][1] = xm1;
+      c.analogX[ch][2] = x0;
+
+      const double mid = (-xm3 + 9.0 * xm2 + 9.0 * xm1 - x0) * 0.0625;
+      const double dMidNew = evalAnalogDelta(mid * driveGain);
+      const double dm0 = c.analogDm[ch][0];
+      const double dm1 = c.analogDm[ch][1];
+      const double dm2 = c.analogDm[ch][2];
+      const double dm3 = dMidNew;
+      c.analogDm[ch][0] = dm1;
+      c.analogDm[ch][1] = dm2;
+      c.analogDm[ch][2] = dm3;
+
+      const double dCenter = evalAnalogDelta(xm3 * driveGain);
+      const double deltaOut = (-dm0 + 9.0 * dm1 + 16.0 * dCenter + 9.0 * dm2 - dm3) * 0.03125;
+      sOut[ch] = linGain * xm3 + deltaOut * invDrive;
     }
+
+    const double sL = sOut[0];
+    const double sR = sOut[1];
 
     const double yL = sL - c.analogDcX1[0] + c.analogDcR * c.analogDcY1[0];
     c.analogDcX1[0] = sL;
@@ -594,22 +643,44 @@ void ProToneDsp64::processStereoFrame(Chain& c, double inL, double inR, double& 
     xL = runSecondOrder(c.airShelf[0], xL);
     xR = runSecondOrder(c.airShelf[1], xR);
 
-    if (c.airEnv > 0.0005) {
-      const double invEnv = 1.0 / std::max(c.airEnv, 0.015);
-      const double nL = bandL * invEnv;
-      const double nR = bandR * invEnv;
-      const double mL = 0.5 * (c.airPrevN[0] + nL);
-      const double mR = 0.5 * (c.airPrevN[1] + nR);
-      c.airPrevN[0] = nL;
-      c.airPrevN[1] = nR;
+    const bool activeEnv = (c.airEnv > 0.0005);
+    const double invEnv = activeEnv ? (1.0 / std::max(c.airEnv, 0.015)) : 0.0;
+    const double nIn[2] = {bandL * invEnv, bandR * invEnv};
+    double hOut[2] = {0.0, 0.0};
+    for (int ch = 0; ch < 2; ++ch) {
+      const double nm3 = c.airN[ch][0];
+      const double nm2 = c.airN[ch][1];
+      const double nm1 = c.airN[ch][2];
+      const double n0 = nIn[ch];
+      c.airN[ch][0] = nm2;
+      c.airN[ch][1] = nm1;
+      c.airN[ch][2] = n0;
 
-      double hL = 0.5 * (shapeAirHarmonics(mL) + shapeAirHarmonics(nL)) * c.airEnv;
-      double hR = 0.5 * (shapeAirHarmonics(mR) + shapeAirHarmonics(nR)) * c.airEnv;
-      hL = runSecondOrder(c.airPostHp[0], hL);
-      hR = runSecondOrder(c.airPostHp[1], hR);
+      // 空气感谐波发生器同样采用 4 点拉格朗日中点 + 7 抽头半带 2x 抗混叠抽取，保留高频空气泛音并深度抑制折叠混叠
+      const double mid = (-nm3 + 9.0 * nm2 + 9.0 * nm1 - n0) * 0.0625;
+      const double dMidNew = activeEnv ? shapeAirHarmonics(mid) : 0.0;
+      const double dm0 = c.airDm[ch][0];
+      const double dm1 = c.airDm[ch][1];
+      const double dm2 = c.airDm[ch][2];
+      const double dm3 = dMidNew;
+      c.airDm[ch][0] = dm1;
+      c.airDm[ch][1] = dm2;
+      c.airDm[ch][2] = dm3;
+
+      const double dCenter = activeEnv ? shapeAirHarmonics(nm3) : 0.0;
+      hOut[ch] = (-dm0 + 9.0 * dm1 + 16.0 * dCenter + 9.0 * dm2 - dm3) * 0.03125 * c.airEnv;
+    }
+
+    if (activeEnv) {
+      const double hL = runSecondOrder(c.airPostHp[0], hOut[0]);
+      const double hR = runSecondOrder(c.airPostHp[1], hOut[1]);
       const double blend = 0.55 * c.airAmount;
       xL += hL * blend;
       xR += hR * blend;
+    } else {
+      // 静默段同步冲刷后置高通历史，防止再触发时产生瞬态爆音
+      (void)runSecondOrder(c.airPostHp[0], 0.0);
+      (void)runSecondOrder(c.airPostHp[1], 0.0);
     }
   }
 
@@ -629,18 +700,43 @@ void ProToneDsp64::initProtector(MasteringProtector& p, double rate) noexcept {
     p.bassHp2[ch] = makeSecondOrder(hp);
   }
   uint32_t look = static_cast<uint32_t>(std::llround(r * 0.0015)); // 1.5 ms lookahead
-  look = std::clamp<uint32_t>(look, 8U, static_cast<uint32_t>(kLookaheadMax - 1));
+  look = std::clamp<uint32_t>(look, 8U, static_cast<uint32_t>(kLookaheadMax - 2));
   p.lookLen = look;
   p.lookIdx = 0;
-  p.holdGain = 1.0;
+  p.dqHead = 0;
+  p.dqTail = 0;
+  p.sampleCounter = 0;
   p.smoothGain = 1.0;
-  p.atkCoeff = std::exp(-1.0 / std::max(1.0, static_cast<double>(look) * 0.35));
+  p.atkCoeff = std::exp(-1.0 / std::max(1.0, static_cast<double>(look) * 0.25));
   p.relCoeff = std::exp(-1.0 / (r * 0.065));
   p.initialized = true;
+  p.hasState = false;
+}
+
+void ProToneDsp64::resetProtector(MasteringProtector& p) noexcept {
+  for (int ch = 0; ch < 2; ++ch) {
+    p.bassLp1[ch].z1 = 0.0;
+    p.bassLp1[ch].z2 = 0.0;
+    p.bassLp2[ch].z1 = 0.0;
+    p.bassLp2[ch].z2 = 0.0;
+    p.bassHp1[ch].z1 = 0.0;
+    p.bassHp1[ch].z2 = 0.0;
+    p.bassHp2[ch].z1 = 0.0;
+    p.bassHp2[ch].z2 = 0.0;
+    std::memset(p.lookBuf[ch], 0, sizeof(p.lookBuf[ch]));
+    std::memset(p.hist[ch], 0, sizeof(p.hist[ch]));
+  }
+  p.lookIdx = 0;
+  p.dqHead = 0;
+  p.dqTail = 0;
+  p.sampleCounter = 0;
+  p.smoothGain = 1.0;
+  p.hasState = false;
 }
 
 void ProToneDsp64::applyMasteringProtector(MasteringProtector& p, double& yL, double& yR,
                                            double& minGainOut, bool bypassBassGuard) noexcept {
+  p.hasState = true;
   double gL = 0.0, gR = 0.0;
   if (bypassBassGuard) {
     gL = yL;
@@ -654,12 +750,12 @@ void ProToneDsp64::applyMasteringProtector(MasteringProtector& p, double& yL, do
     gR = softGuardBass(lowR) + hiR;
   }
 
+  const uint32_t kMask = static_cast<uint32_t>(kLookaheadMax - 1);
   const uint32_t wIdx = p.lookIdx;
-  const uint32_t rIdx = (wIdx + static_cast<uint32_t>(kLookaheadMax) - p.lookLen) &
-                        static_cast<uint32_t>(kLookaheadMax - 1);
+  const uint32_t rIdx = (wIdx + static_cast<uint32_t>(kLookaheadMax) - p.lookLen) & kMask;
   p.lookBuf[0][wIdx] = gL;
   p.lookBuf[1][wIdx] = gR;
-  p.lookIdx = (wIdx + 1) & static_cast<uint32_t>(kLookaheadMax - 1);
+  p.lookIdx = (wIdx + 1U) & kMask;
 
   for (int i = 0; i < 3; ++i) {
     p.hist[0][i] = p.hist[0][i + 1];
@@ -673,19 +769,27 @@ void ProToneDsp64::applyMasteringProtector(MasteringProtector& p, double& yL, do
   constexpr double kCeiling = 0.9660508789898133; // -0.3 dBFS
   const double desired = (tp > kCeiling) ? (kCeiling / tp) : 1.0;
 
-  if (desired <= p.holdGain) {
-    p.holdGain = desired;
-    p.holdCountdown = p.lookLen;
-  } else if (p.holdCountdown > 0) {
-    --p.holdCountdown;
-  } else {
-    p.holdGain = p.relCoeff * p.holdGain + (1.0 - p.relCoeff) * desired;
+  // 单调队列维护 [n - lookLen, n] 窗口内最小所需增益，确保任意次级峰值均被完整保持至离开预读缓冲
+  const uint64_t curSample = p.sampleCounter++;
+  while (p.dqHead != p.dqTail) {
+    const uint32_t back = (p.dqTail - 1U) & kMask;
+    if (p.minDeque[back].desiredGain >= desired) {
+      p.dqTail = back;
+    } else {
+      break;
+    }
   }
+  p.minDeque[p.dqTail] = PeakDequeEntry{curSample, desired};
+  p.dqTail = (p.dqTail + 1U) & kMask;
+  while (p.dqHead != p.dqTail && p.minDeque[p.dqHead].sampleIndex + p.lookLen < curSample) {
+    p.dqHead = (p.dqHead + 1U) & kMask;
+  }
+  const double windowMinGain = (p.dqHead != p.dqTail) ? p.minDeque[p.dqHead].desiredGain : desired;
 
-  if (p.holdGain < p.smoothGain) {
-    p.smoothGain = p.atkCoeff * p.smoothGain + (1.0 - p.atkCoeff) * p.holdGain;
+  if (windowMinGain < p.smoothGain) {
+    p.smoothGain = p.atkCoeff * p.smoothGain + (1.0 - p.atkCoeff) * windowMinGain;
   } else {
-    p.smoothGain = p.relCoeff * p.smoothGain + (1.0 - p.relCoeff) * p.holdGain;
+    p.smoothGain = p.relCoeff * p.smoothGain + (1.0 - p.relCoeff) * windowMinGain;
   }
 
   if (p.smoothGain < minGainOut) minGainOut = p.smoothGain;
@@ -765,6 +869,10 @@ void ProToneDsp64::processInPlace(double* left, double* right, size_t frames) {
   Chain& oldChain = chains_[oldChainIdx_];
 
   if (!nextChain.active && fadeRemaining_ == 0) {
+    // 已稳定落入旁路状态：清空 1.5 ms 保护器残留缓冲，防止下次开启泄出旧音频
+    if (protector_.hasState) {
+      resetProtector(protector_);
+    }
     // Bit-exact bypass: still update peak meter without modifying a single sample bit!
     double maxL = 0.0, maxR = 0.0;
     for (size_t i = 0; i < frames; ++i) {
@@ -789,11 +897,9 @@ void ProToneDsp64::processInPlace(double* left, double* right, size_t frames) {
   uint64_t clips = 0;
 
   const bool nextToneProtected = (nextChain.active && !nextChain.bypassEffects && nextChain.levelMode == 0);
-  const bool oldToneProtected = (fadeRemaining_ > 0 && oldChain.active && !oldChain.bypassEffects && oldChain.levelMode == 0);
-  const bool nextBoostProtected = (nextChain.active && nextChain.levelingBoosts);
-  const bool oldBoostProtected = (fadeRemaining_ > 0 && oldChain.active && oldChain.levelingBoosts);
-  const bool useProtector = (nextToneProtected || oldToneProtected || nextBoostProtected || oldBoostProtected);
-  const bool bypassBassGuard = !(nextToneProtected || oldToneProtected);
+  const bool oldToneProtected = (oldChain.active && !oldChain.bypassEffects && oldChain.levelMode == 0);
+  const bool nextNeedsProt = nextToneProtected || (nextChain.active && nextChain.levelingBoosts);
+  const bool oldNeedsProt = oldToneProtected || (oldChain.active && oldChain.levelingBoosts);
 
   for (size_t i = 0; i < frames; ++i) {
     const double inL = std::isfinite(left[i]) ? left[i] : 0.0;
@@ -809,14 +915,38 @@ void ProToneDsp64::processInPlace(double* left, double* right, size_t frames) {
       processStereoFrame(oldChain, inL, inR, oldL, oldR);
       const double t = static_cast<double>(fadeRemaining_) / static_cast<double>(fadeLength_);
       const double mixOld = 0.5 * (1.0 - std::cos(kPi * t));
-      yL += mixOld * (oldL - yL);
-      yR += mixOld * (oldR - yR);
-      --fadeRemaining_;
-    }
 
-    if (useProtector) {
-      applyMasteringProtector(protector_, yL, yR, minLimGain, bypassBassGuard);
+      if (oldNeedsProt && nextNeedsProt) {
+        // 两侧均需保护器：先做余弦混音，再经同一条保护器延时线保持相位连续
+        yL += mixOld * (oldL - yL);
+        yR += mixOld * (oldR - yR);
+        applyMasteringProtector(protector_, yL, yR, minLimGain, !(nextToneProtected || oldToneProtected));
+      } else if (oldNeedsProt && !nextNeedsProt) {
+        // 保护器 ON -> OFF：仅旧侧走保护器、新侧直通，30 ms 平滑淡出后立即清零 lookBuf（无块边界爆音）
+        applyMasteringProtector(protector_, oldL, oldR, minLimGain, !oldToneProtected);
+        yL += mixOld * (oldL - yL);
+        yR += mixOld * (oldR - yR);
+      } else if (!oldNeedsProt && nextNeedsProt) {
+        // 保护器 OFF -> ON：旧侧直通、仅新侧预热并经保护器平滑淡入
+        applyMasteringProtector(protector_, yL, yR, minLimGain, !nextToneProtected);
+        yL += mixOld * (oldL - yL);
+        yR += mixOld * (oldR - yR);
+      } else {
+        if (protector_.hasState) resetProtector(protector_);
+        yL += mixOld * (oldL - yL);
+        yR += mixOld * (oldR - yR);
+        if (std::abs(yL) > 1.0) ++clips;
+        if (std::abs(yR) > 1.0) ++clips;
+      }
+
+      --fadeRemaining_;
+      if (fadeRemaining_ == 0 && !nextNeedsProt && protector_.hasState) {
+        resetProtector(protector_);
+      }
+    } else if (nextNeedsProt) {
+      applyMasteringProtector(protector_, yL, yR, minLimGain, !nextToneProtected);
     } else {
+      if (protector_.hasState) resetProtector(protector_);
       if (std::abs(yL) > 1.0) ++clips;
       if (std::abs(yR) > 1.0) ++clips;
     }

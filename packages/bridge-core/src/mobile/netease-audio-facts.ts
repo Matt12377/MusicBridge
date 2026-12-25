@@ -25,9 +25,9 @@ export async function readMobileNeteaseAudioFacts(size: number,
   const finish = (value: Omit<MobileNeteaseObservedAudio, 'size' | 'headerSha256'>): Readonly<MobileNeteaseObservedAudio> =>
     Object.freeze({ ...value, audio: Object.freeze({ ...value.audio }), size,
       headerSha256: createHash('sha256').update(Buffer.concat(headers)).digest('hex') });
-  if (first.subarray(0, 4).toString('ascii') === 'fLaC') {
-    const head = await read(0, 42);
-    if ((head[4]! & 0x7f) !== 0 || head.readUIntBE(5, 3) !== 34) return unsupported();
+  const parseFlacAt = async (flacOffset: number): Promise<Readonly<MobileNeteaseObservedAudio>> => {
+    const head = await read(flacOffset, 42);
+    if (head.subarray(0, 4).toString('ascii') !== 'fLaC' || (head[4]! & 0x7f) !== 0 || head.readUIntBE(5, 3) !== 34) return unsupported();
     const minBlock = head.readUInt16BE(8), maxBlock = head.readUInt16BE(10);
     if (minBlock < 16 || maxBlock < minBlock) return unsupported();
     const packed = head.readBigUInt64BE(18), sampleRateHz = Number(packed >> 44n);
@@ -38,6 +38,9 @@ export async function readMobileNeteaseAudioFacts(size: number,
     if (duration > BigInt(Number.MAX_SAFE_INTEGER)) return unsupported();
     return finish({ audio: { codec: 'flac', container: 'flac', sampleRateHz, bitsPerSample, channels },
       durationMs: Number(duration), contentType: 'audio/flac' });
+  };
+  if (first.subarray(0, 4).toString('ascii') === 'fLaC') {
+    return parseFlacAt(0);
   }
   let offset = 0;
   if (first.subarray(0, 3).toString('ascii') === 'ID3') {
@@ -47,8 +50,8 @@ export async function readMobileNeteaseAudioFacts(size: number,
     if (flags & (version === 2 ? 0x3f : version === 3 ? 0x1f : 0x0f)) return unsupported();
     const tagSize = first[6]! * 2 ** 21 + first[7]! * 2 ** 14 + first[8]! * 2 ** 7 + first[9]!;
     offset = 10 + tagSize + (version === 4 && flags & 0x10 ? 10 : 0);
-    // 随机跳过只读标签，不分配标签内容；上限仍独立拒绝不可信大前缀。
-    if (offset > 1_048_576 || offset + 4 > size) return unsupported();
+    // 随机跳过只读标签（支持含高清封面的大 ID3v2，最高 4 MiB），不分配标签内容；超限仍拒绝。
+    if (offset > 4 * 1024 * 1024 || offset + 4 > size) return unsupported();
   }
   function mp3(head: Buffer) {
     const a = head[1]!, b = head[2]!, c = head[3]!;
@@ -62,9 +65,29 @@ export async function readMobileNeteaseAudioFacts(size: number,
     const frameBytes = Math.floor((version === 3 ? 144_000 : 72_000) * bitrateKbps / sampleRateHz) + (b >> 1 & 1);
     return { version, sampleRateHz, channels, bitrateKbps, frameBytes };
   }
-  const frame = mp3(await read(offset, 4)), next = mp3(await read(offset + frame.frameBytes, 4));
+  const peekLen = Math.min(4096, size - offset);
+  if (peekLen < 4) return unsupported();
+  const postTag = await read(offset, peekLen);
+  // 支持前置 ID3v2 标签包裹的标准 FLAC 文件（网易云/部分压制源常见）
+  if (offset > 0 && postTag.subarray(0, 4).toString('ascii') === 'fLaC') {
+    return parseFlacAt(offset);
+  }
+  // 容忍 ID3v2 后或文件头部的有限零字节填充（<= 4092 字节），严禁跳过任意非零垃圾数据
+  let syncOffset = 0;
+  while (syncOffset + 4 <= postTag.length && postTag[syncOffset] === 0x00) {
+    syncOffset += 1;
+  }
+  if (syncOffset + 4 > postTag.length) return unsupported();
+  const frameStart = offset + syncOffset;
+  const frame = mp3(postTag.subarray(syncOffset, syncOffset + 4));
+  const nextStart = frameStart + frame.frameBytes;
+  if (nextStart + 4 > size) return unsupported();
+  const nextHead = nextStart + 4 <= offset + postTag.length
+    ? postTag.subarray(nextStart - offset, nextStart - offset + 4)
+    : await read(nextStart, 4);
+  const next = mp3(nextHead);
   if (frame.version !== next.version || frame.sampleRateHz !== next.sampleRateHz || frame.channels !== next.channels
-    || offset + frame.frameBytes + next.frameBytes > size) return unsupported();
+    || nextStart + next.frameBytes > size) return unsupported();
   return finish({ audio: { codec: 'mp3', container: 'mp3', sampleRateHz: frame.sampleRateHz, channels: frame.channels,
     bitrateKbps: frame.bitrateKbps }, durationMs: null, contentType: 'audio/mpeg' });
 }

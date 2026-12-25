@@ -140,7 +140,9 @@ class ProToneDsp64 {
     double analogDepth = 0.0;
     double analogRmsSq = 0.025;
     double analogRmsCoeff = 0.0;
-    double analogPrevX[2]{};
+    // 2x 半带抗混叠非线性增量滤波历史（3 样本输入 + 3 样本中点增量，与干声严格同相零偏斜）
+    double analogX[2][3]{};
+    double analogDm[2][3]{};
     double analogDcX1[2]{};
     double analogDcY1[2]{};
     double analogDcR = 0.0;
@@ -161,7 +163,8 @@ class ProToneDsp64 {
     SecondOrderFilter airShelf[2]{};
     double airEnv = 0.0;
     double airEnvCoeff = 0.0;
-    double airPrevN[2]{};
+    double airN[2][3]{};
+    double airDm[2][3]{};
 
     double preampLin = 1.0;
     double levelingLin = 1.0;
@@ -169,6 +172,11 @@ class ProToneDsp64 {
     uint32_t levelMode = 0;
     bool active = false;
     bool bypassEffects = false;
+  };
+
+  struct PeakDequeEntry {
+    uint64_t sampleIndex = 0;
+    double desiredGain = 1.0;
   };
 
   struct MasteringProtector {
@@ -180,12 +188,16 @@ class ProToneDsp64 {
     uint32_t lookLen = 64;
     uint32_t lookIdx = 0;
     double hist[2][4]{};
-    double holdGain = 1.0;
-    uint32_t holdCountdown = 0;
+    // 单调递增双端队列：O(1) 滑动窗口最小值，绝不遗漏 1.5 ms 预读窗内的次级峰值
+    PeakDequeEntry minDeque[kLookaheadMax]{};
+    uint32_t dqHead = 0;
+    uint32_t dqTail = 0;
+    uint64_t sampleCounter = 0;
     double smoothGain = 1.0;
     double atkCoeff = 0.0;
     double relCoeff = 0.0;
     bool initialized = false;
+    bool hasState = false;
   };
 
   static BiquadCoeff makeBiquad(int32_t type, double rate, double freqHz, double gainDb, double q) noexcept;
@@ -194,6 +206,7 @@ class ProToneDsp64 {
   static void buildChain(Chain& chain, const ProToneParams& p, double volumeLevelingDb, double rate) noexcept;
   static void processStereoFrame(Chain& c, double inL, double inR, double& outL, double& outR) noexcept;
   static void initProtector(MasteringProtector& p, double rate) noexcept;
+  static void resetProtector(MasteringProtector& p) noexcept;
   static void applyMasteringProtector(MasteringProtector& p, double& yL, double& yR,
                                       double& minGainOut, bool bypassBassGuard) noexcept;
 

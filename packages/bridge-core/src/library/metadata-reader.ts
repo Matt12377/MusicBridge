@@ -57,7 +57,7 @@ function checkedRustResult(value: MetadataReadResult, input: MetadataWorkerInput
   if(evidence.bytesRead>input.budget.totalReadBytes || evidence.maxReadBytes>input.budget.singleReadBytes
     || evidence.allocationBytes>input.budget.totalAllocationBytes || !nonnegative(evidence.elapsedMs) || evidence.wholeAudioHash!==false || evidence.wholeAudioDecode!==false
     || !Array.isArray(value.coverEvidence) || value.coverEvidence.length>8)return false;
-  for(const cover of value.coverEvidence)if(!object(cover) || !keys(cover,['mime','bytes','sha256','evidence']) || !['image/png','image/jpeg'].includes(cover.mime)
+  for(const cover of value.coverEvidence)if(!object(cover) || !keys(cover,['mime','bytes','sha256','evidence']) || !['image/png','image/jpeg','image/webp'].includes(cover.mime)
     || !Number.isSafeInteger(cover.bytes) || cover.bytes<1 || cover.bytes>input.budget.coverBytes || !/^[a-f0-9]{64}$/u.test(cover.sha256)
     || cover.evidence!=='encoded-bytes-magic-and-digest')return false;
   if(['DSF','DFF'].includes(technical.container) && (!input.dsdMetadataEnabled || technical.codec!=='DSD' || technical.lossless!==true

@@ -16,7 +16,7 @@ export interface MetadataTechnical {
   evidence: 'bounded-parser-reported';
 }
 /** 只证明读到的编码封面字节与magic；不返回图像数据，不声明已解码或绘制。 */
-export interface MetadataCoverEvidence { mime: 'image/png' | 'image/jpeg'; bytes: number; sha256: string; evidence: 'encoded-bytes-magic-and-digest' }
+export interface MetadataCoverEvidence { mime: 'image/png' | 'image/jpeg' | 'image/webp'; bytes: number; sha256: string; evidence: 'encoded-bytes-magic-and-digest' }
 export interface MetadataReadEvidence { bytesRead: number; readCalls: number; maxReadBytes: number; allocationBytes: number; elapsedMs: number; wholeAudioHash: false; wholeAudioDecode: false }
 export type MetadataReadFailure = 'REVOKED' | 'SOURCE_ROOT_OFFLINE' | 'OUTSIDE_ROOT' | 'MISSING' | 'CONTENT_CHANGED' | 'IO_ERROR'
   | 'BUDGET_EXCEEDED' | 'PARSE_FAILED' | 'UNSUPPORTED' | 'TIMEOUT' | 'WORKER_START_TIMEOUT' | 'CANCELLED'

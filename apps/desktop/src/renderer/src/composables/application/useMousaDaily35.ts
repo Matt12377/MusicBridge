@@ -3,6 +3,11 @@ import { computed, ref } from 'vue'
 import type {
   MousaDaily35Issue,
   MousaFeedbackEventInput,
+  MousaHeartbeatFeedbackResult,
+  MousaHeartbeatFeedbackSignal,
+  MousaHeartbeatMode,
+  MousaHeartbeatSessionBatch,
+  MousaHeartbeatTrackItem,
   MousaHeartPlaylistEntry,
   MousaHeartPlaylistPage,
   MousaHeartSourceKind,
@@ -92,6 +97,7 @@ export function useMousaDaily35(
   getApi: () => MousaDaily35PublicApi | undefined,
   options?: {
     resolveTargetClient?: () => Promise<'desktop' | 'mobile' | 'roon'>
+    onHeartbeatReplacements?: (items: readonly MousaHeartbeatTrackItem[]) => void
   },
 ) {
   const heartsPage = ref<MousaHeartPlaylistPage>(emptyHeartsPage())
@@ -110,6 +116,15 @@ export function useMousaDaily35(
   const daily35Issue = ref<MousaDaily35Issue | null>(null)
   const daily35Loading = ref(false)
   const daily35Error = ref<string | null>(null)
+  const daily35LocalOnly = ref(false)
+
+  const heartbeatSession = ref<MousaHeartbeatSessionBatch | null>(null)
+  const heartbeatItems = ref<readonly MousaHeartbeatTrackItem[]>([])
+  const heartbeatLoading = ref(false)
+  const heartbeatError = ref<string | null>(null)
+  const heartbeatMode = ref<MousaHeartbeatMode>('balanced')
+  const heartbeatLocalOnly = ref(false)
+  let heartbeatGeneration = 0
   const activeLocalChannelId = ref<MousaLocalChannelId>('hk-tw-pop')
   const localChannelPlaylist = ref<MousaLocalChannelPlaylist | null>(null)
   const localChannelLoading = ref(false)
@@ -446,7 +461,12 @@ export function useMousaDaily35(
       // Audit #R04: Pass `'roon'` when Roon is the active desktop output so CUE-only slots are substituted!
       const targetClient = await resolveDesktopTargetClient()
       if (generation !== dailyGeneration) return
-      const issue = await api.getIssue({ timeZone, targetClient, ...(forceRefresh ? { refresh: true } : {}) })
+      const issue = await api.getIssue({
+        timeZone,
+        targetClient,
+        ...(forceRefresh ? { refresh: true } : {}),
+        ...(daily35LocalOnly.value ? { localOnly: true } : {}),
+      })
       if (generation !== dailyGeneration || !acceptAccount(issue.accountDomain)) return
       daily35Issue.value = issue
       void loadProfileSummary()
@@ -549,6 +569,136 @@ export function useMousaDaily35(
     }
   }
 
+  function setDaily35LocalOnly(enabled: boolean): void {
+    if (daily35LocalOnly.value === enabled) return
+    daily35LocalOnly.value = enabled
+    void loadDaily35(false)
+  }
+
+  async function startHeartbeat(opts: {
+    seedRecordingId?: string
+    seedLocalTrackId?: string
+    seedNeteaseTrackId?: string
+    mode?: MousaHeartbeatMode
+    localOnly?: boolean
+    batchSize?: number
+  } = {}): Promise<MousaHeartbeatSessionBatch | null> {
+    const api = getApi()
+    if (!api?.heartbeatStart) return null
+    const generation = ++heartbeatGeneration
+    const mode = opts.mode ?? heartbeatMode.value
+    const localOnly = opts.localOnly ?? heartbeatLocalOnly.value
+    heartbeatMode.value = mode
+    heartbeatLocalOnly.value = localOnly
+    heartbeatLoading.value = true
+    heartbeatError.value = null
+    try {
+      const targetClient = await resolveDesktopTargetClient()
+      if (generation !== heartbeatGeneration) return null
+      const batch = await api.heartbeatStart({
+        ...(opts.seedRecordingId ? { seedRecordingId: opts.seedRecordingId } : {}),
+        ...(opts.seedLocalTrackId ? { seedLocalTrackId: opts.seedLocalTrackId } : {}),
+        ...(opts.seedNeteaseTrackId ? { seedNeteaseTrackId: opts.seedNeteaseTrackId } : {}),
+        mode,
+        localOnly,
+        ...(opts.batchSize !== undefined ? { batchSize: opts.batchSize } : {}),
+        targetClient,
+      })
+      if (generation !== heartbeatGeneration || !acceptAccount(batch.accountDomain)) return null
+      heartbeatSession.value = batch
+      heartbeatItems.value = batch.items
+      return batch
+    } catch (error) {
+      if (generation === heartbeatGeneration) {
+        heartbeatError.value = error instanceof Error ? error.message : '无法开启心动模式'
+      }
+      return null
+    } finally {
+      if (generation === heartbeatGeneration) heartbeatLoading.value = false
+    }
+  }
+
+  async function fetchNextHeartbeat(count = 8): Promise<readonly MousaHeartbeatTrackItem[]> {
+    const api = getApi()
+    const current = heartbeatSession.value
+    if (!api?.heartbeatNext || !current) return []
+    const generation = heartbeatGeneration
+    try {
+      const targetClient = await resolveDesktopTargetClient()
+      const res = await api.heartbeatNext({
+        sessionId: current.sessionId,
+        count,
+        mode: heartbeatMode.value,
+        localOnly: heartbeatLocalOnly.value,
+        targetClient,
+      })
+      if (generation !== heartbeatGeneration || heartbeatSession.value?.sessionId !== current.sessionId) return []
+      heartbeatSession.value = {
+        ...current,
+        mode: res.mode,
+        localOnly: res.localOnly,
+        localMatchRate: res.localMatchRate,
+      }
+      heartbeatItems.value = [...heartbeatItems.value, ...res.items]
+      return res.items
+    } catch {
+      return []
+    }
+  }
+
+  async function sendHeartbeatFeedback(
+    recordingId: string,
+    signal: MousaHeartbeatFeedbackSignal,
+    listenedMs?: number,
+    replacementCount = 4,
+  ): Promise<MousaHeartbeatFeedbackResult | null> {
+    const api = getApi()
+    const current = heartbeatSession.value
+    if (!api?.heartbeatFeedback || !current) return null
+    const generation = heartbeatGeneration
+    try {
+      const targetClient = await resolveDesktopTargetClient()
+      const res = await api.heartbeatFeedback({
+        sessionId: current.sessionId,
+        recordingId,
+        signal,
+        ...(listenedMs !== undefined ? { listenedMs } : {}),
+        replacementCount,
+        targetClient,
+      })
+      if (generation !== heartbeatGeneration || heartbeatSession.value?.sessionId !== current.sessionId) return null
+      if (res.replacementItems?.length) {
+        heartbeatItems.value = [...heartbeatItems.value, ...res.replacementItems]
+        options?.onHeartbeatReplacements?.(res.replacementItems)
+      }
+      return res
+    } catch {
+      return null
+    }
+  }
+
+  function setHeartbeatMode(mode: MousaHeartbeatMode): void {
+    heartbeatMode.value = mode
+    if (heartbeatSession.value) {
+      heartbeatSession.value = { ...heartbeatSession.value, mode }
+    }
+  }
+
+  function setHeartbeatLocalOnly(localOnly: boolean): void {
+    heartbeatLocalOnly.value = localOnly
+    if (heartbeatSession.value) {
+      heartbeatSession.value = { ...heartbeatSession.value, localOnly }
+    }
+  }
+
+  function stopHeartbeat(): void {
+    ++heartbeatGeneration
+    heartbeatSession.value = null
+    heartbeatItems.value = []
+    heartbeatLoading.value = false
+    heartbeatError.value = null
+  }
+
   function submitEvents(events: readonly MousaFeedbackEventInput[]): void {
     const api = getApi()
     if (!api || !events.length) return
@@ -561,7 +711,32 @@ export function useMousaDaily35(
         || ev.playbackOrigin === 'recording-workbench'
         || ev.playbackOrigin === 'test-audition',
     }))
-    void api.submitFeedback({ events: enriched, timeZone }).catch(() => undefined)
+    // 心动模式会话中的有效收听/重听/快速切歌交由 heartbeatFeedback 单路径写账本并驱动 CLAP 氛围漂移，
+    // 避免同时调用 submitFeedback 造成同条事件 2× 重复写入；仅在会话已失效未能受理时才回退 submitFeedback。
+    const canRouteHeartbeat = Boolean(heartbeatSession.value && !auditionExcludeMode.value && api.heartbeatFeedback)
+    const remaining: typeof enriched = []
+    for (const ev of enriched) {
+      const isHeartbeatHandled = canRouteHeartbeat
+        && ev.playbackOrigin === 'heartbeat'
+        && !ev.excludeFromLearning
+        && (ev.eventType === 'effective_listen' || ev.eventType === 'replay' || ev.eventType === 'manual_skip')
+      if (isHeartbeatHandled) {
+        void sendHeartbeatFeedback(ev.recordingId, ev.eventType as 'effective_listen' | 'replay' | 'manual_skip', ev.listenedMs)
+          .then(result => {
+            if (!result) {
+              void api.submitFeedback({ events: [ev], timeZone }).catch(() => undefined)
+            }
+          })
+          .catch(() => {
+            void api.submitFeedback({ events: [ev], timeZone }).catch(() => undefined)
+          })
+      } else {
+        remaining.push(ev)
+      }
+    }
+    if (remaining.length > 0) {
+      void api.submitFeedback({ events: remaining, timeZone }).catch(() => undefined)
+    }
   }
 
   function observeVisibleRecording(item: MousaDaily35Item): void {
@@ -670,6 +845,7 @@ export function useMousaDaily35(
     ++heartsGeneration
     ++indexGeneration
     ++localChannelRequestSeq
+    ++heartbeatGeneration
     memberDomain = nextAccountDomain?.trim() || undefined
     activeAccountDomain.value = memberDomain ?? 'mousa:owner'
     auditionExcludeMode.value = readAuditionMode(activeAccountDomain.value)
@@ -689,6 +865,11 @@ export function useMousaDaily35(
     pendingHeartKeys.value = new Set()
     heartIndexLoaded = false
     daily35Issue.value = null
+    daily35LocalOnly.value = false
+    heartbeatSession.value = null
+    heartbeatItems.value = []
+    heartbeatLoading.value = false
+    heartbeatError.value = null
     localChannelPlaylist.value = null
     localChannelPreviews.value = {}
     localChannelPreviewsLoaded = false
@@ -712,6 +893,20 @@ export function useMousaDaily35(
     daily35Issue,
     daily35Loading,
     daily35Error,
+    daily35LocalOnly,
+    setDaily35LocalOnly,
+    heartbeatSession,
+    heartbeatItems,
+    heartbeatLoading,
+    heartbeatError,
+    heartbeatMode,
+    heartbeatLocalOnly,
+    startHeartbeat,
+    fetchNextHeartbeat,
+    sendHeartbeatFeedback,
+    setHeartbeatMode,
+    setHeartbeatLocalOnly,
+    stopHeartbeat,
     activeLocalChannelId,
     localChannelPlaylist,
     localChannelLoading,

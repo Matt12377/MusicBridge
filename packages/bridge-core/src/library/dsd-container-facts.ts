@@ -68,7 +68,50 @@ export async function readDsdContainerFacts(size: number,
       bitOrder:packing === 1 ? 'lsbf-planar':'msbf-planar'};
   }
   if (text(first,0,4) !== 'FRM8' || text(first,12,4) !== 'DSD ') fail('UNSUPPORTED');
-  if (safe(view(first).getBigUint64(4)) !== size - 12) fail();
+  const frm8End = 12 + safe(view(first).getBigUint64(4));
+  if (frm8End > size) fail();
+  if (frm8End < size) {
+    // 与 Rust media-worker/src/formats.rs 严格对齐：容忍 DFF（DSDIFF）FRM8 末尾追加的裸 ID3v2 标签
+    // （含奇数长度尾 0 填充）或 12 字节 ID3 / id3 块（含奇数长度尾 0 填充），仍严格拒绝尾部垃圾字节。
+    let trailingStart = frm8End;
+    if (frm8End % 2 === 1 && size - frm8End >= 1) {
+      const padByte = await read(frm8End, 1);
+      if (padByte[0] === 0) trailingStart = frm8End + 1;
+    }
+    if (trailingStart < size) {
+      const remaining = size - trailingStart;
+      if (remaining < 10) fail();
+      const probe = await read(trailingStart, Math.min(12, remaining));
+      if (text(probe, 0, 3) === 'ID3' && [2, 3, 4].includes(probe[3]!) && probe[4] !== 255
+        && ![probe[6], probe[7], probe[8], probe[9]].some(n => n === undefined || n > 127)) {
+        const tagBytes = probe[6]! * 2_097_152 + probe[7]! * 16_384 + probe[8]! * 128 + probe[9]!;
+        const footer = probe[3] === 4 && (probe[5]! & 0x10) !== 0 ? 10 : 0;
+        const id3Bytes = 10 + tagBytes + footer;
+        const id3End = trailingStart + id3Bytes;
+        if (!Number.isSafeInteger(id3End) || id3End > size) fail();
+        if (id3End !== size && !(id3End + 1 === size && id3Bytes % 2 === 1 && (await read(id3End, 1))[0] === 0)) {
+          fail();
+        }
+      } else if (probe.length === 12 && (text(probe, 0, 4) === 'ID3 ' || text(probe, 0, 4) === 'id3 ')) {
+        const chunkLen = safe(view(probe).getBigUint64(4));
+        const payloadStart = trailingStart + 12;
+        const payloadEnd = payloadStart + chunkLen;
+        if (chunkLen < 10 || !Number.isSafeInteger(payloadEnd) || payloadEnd > size) fail();
+        if (payloadEnd !== size && !(payloadEnd + 1 === size && chunkLen % 2 === 1 && (await read(payloadEnd, 1))[0] === 0)) {
+          fail();
+        }
+        const tag = await read(payloadStart, 10);
+        if (text(tag, 0, 3) !== 'ID3' || ![2, 3, 4].includes(tag[3]!) || tag[4] === 255
+          || [tag[6], tag[7], tag[8], tag[9]].some(n => n === undefined || n > 127)) fail();
+        const tagBytes = tag[6]! * 2_097_152 + tag[7]! * 16_384 + tag[8]! * 128 + tag[9]!;
+        const footer = tag[3] === 4 && (tag[5]! & 0x10) !== 0 ? 10 : 0;
+        const totalId3 = 10 + tagBytes + footer;
+        if (!Number.isSafeInteger(totalId3) || totalId3 > chunkLen) fail();
+      } else {
+        fail();
+      }
+    }
+  }
   let chunks = 0, version = false, properties = false, rate: number | undefined, channels: number | undefined;
   let compression = false, dataOffset: number | undefined, dataBytes: number | undefined;
   let channelIds: string[] | undefined;
@@ -82,8 +125,8 @@ export async function readDsdContainerFacts(size: number,
     return {id:text(h,0,4),n,payload:at+12,next:at+12+n+n%2};
   };
   let at = 16;
-  while (at < size) {
-    const c = await chunk(at,size);
+  while (at < frm8End) {
+    const c = await chunk(at,frm8End);
     if (!version && (at !== 16 || c.id !== 'FVER')) fail();
     if (c.id === 'FVER') {
       if (version || c.n !== 4) fail();
@@ -128,7 +171,7 @@ export async function readDsdContainerFacts(size: number,
     } else if (c.id === 'DST ' || c.id === 'DSTI') fail('UNSUPPORTED');
     at = c.next;
   }
-  if (at !== size || !version || !properties || rate === undefined || channels === undefined || channelIds === undefined
+  if (at !== frm8End || !version || !properties || rate === undefined || channels === undefined || channelIds === undefined
     || dataOffset === undefined || dataBytes === undefined || dataBytes % channels !== 0) fail();
   const samples = dataBytes * 8 / channels;
   if (!Number.isSafeInteger(samples) || samples < 8) fail();

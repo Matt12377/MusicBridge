@@ -6,6 +6,7 @@
 #include "lpcm_stream_output.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -29,6 +30,37 @@ std::atomic<bool> gTerminateRequested{false};
 
 void handleSignal(int) noexcept {
   gTerminateRequested.store(true, std::memory_order_release);
+}
+
+// 可被 SIGTERM/SIGINT 立即中断的 stdin 按行读取（配合 sigaction 无 SA_RESTART，确保退出前可靠释放 Hog Mode）
+bool readStdinLineInterruptible(std::string& buffer, std::string& outLine) {
+  while (true) {
+    const size_t nl = buffer.find('\n');
+    if (nl != std::string::npos) {
+      outLine = buffer.substr(0, nl);
+      if (!outLine.empty() && outLine.back() == '\r') outLine.pop_back();
+      buffer.erase(0, nl + 1);
+      return true;
+    }
+    if (gTerminateRequested.load(std::memory_order_acquire)) return false;
+    char tmp[1024];
+    const ssize_t n = ::read(STDIN_FILENO, tmp, sizeof(tmp));
+    if (n > 0) {
+      buffer.append(tmp, static_cast<size_t>(n));
+    } else if (n == 0) {
+      if (!buffer.empty()) {
+        outLine = std::move(buffer);
+        buffer.clear();
+        if (!outLine.empty() && outLine.back() == '\r') outLine.pop_back();
+        return true;
+      }
+      return false;
+    } else if (errno == EINTR) {
+      if (gTerminateRequested.load(std::memory_order_acquire)) return false;
+    } else {
+      return false;
+    }
+  }
 }
 
 void emitJsonLine(const std::string& line) {
@@ -416,7 +448,10 @@ class AudioEngineDaemon {
     os << "{\"event\":\"telemetry\",\"sessionId\":" << json::escape(job.sessionId)
        << ",\"backend\":" << json::escape(job.outputMode == "lpcm-stream" ? "upnp" : "coreaudio")
        << ",\"deviceName\":" << json::escape(caFacts ? caFacts->deviceName : "UPnP Renderer")
-       << ",\"inputFormat\":" << json::escape(info.formatLabel + " " + std::to_string(info.sourceBitsPerSample) + "-bit / " +
+       << ",\"inputFormat\":" << json::escape(info.formatLabel +
+                                              (info.sourceBitsPerSample > 0
+                                                   ? (" " + std::to_string(info.sourceBitsPerSample) + "-bit / ")
+                                                   : " / ") +
                                               std::to_string(info.sourceSampleRateHz) + " Hz")
        << ",\"outputFormat\":" << json::escape(
               job.outputMode == "lpcm-stream"
@@ -562,7 +597,7 @@ class AudioEngineDaemon {
     } decGuard{this};
 
     std::string err;
-    if (!decoder->openLoopbackUrl(job.mediaUrl, job.formatHint, err, job.localFilePath, job.ffmpegPath)) {
+    if (!decoder->openLoopbackUrl(job.mediaUrl, job.formatHint, err, job.localFilePath, job.ffmpegPath, job.startPositionMs)) {
       if (!stopFlag_.load(std::memory_order_acquire)) emitError(job.sessionId, err);
       return false;
     }
@@ -576,11 +611,9 @@ class AudioEngineDaemon {
 
     auto wantDopNow = [&]() -> bool {
       std::lock_guard<std::mutex> lock(dspMutex_);
-      // Never route DSD via DoP while active software attenuation is in effect (DoP cannot be attenuated!)
-      const bool swVolAttenuated = dspConfig_.softwareVolumeDb < -0.05;
-      return job.outputMode == "coreaudio" && info.isDsd && dspConfig_.pureDirect && !swVolAttenuated &&
-             job.dopEnabled && info.dopSampleRateHz > 0 &&
-             (job.maxSampleRateHz == 0 || info.dopSampleRateHz <= job.maxSampleRateHz);
+      // 统一校验 DoP 条件：排除软件音量衰减、房间校正、Pro Studio Tone 以及 Direct Source 独立音量平衡
+      return shouldUseDopForDsp(dspConfig_, job.outputMode == "coreaudio", info.isDsd,
+                                job.dopEnabled, info.dopSampleRateHz, job.maxSampleRateHz);
     };
 
     DopNegotiationState dopState;
@@ -592,6 +625,7 @@ class AudioEngineDaemon {
     LpcmStreamOutput lpcmOut;
     uint32_t actualOutRate = desiredRate;
     bool activeDop = false;
+    bool reusedCoreAudioDevice = false;
 
     auto openOrReuseCoreAudio = [&](bool dopFlag, uint32_t rateHz) -> bool {
       CoreAudioOpenRequest caReq;
@@ -607,8 +641,11 @@ class AudioEngineDaemon {
         caFacts = caOut.facts();
         actualOutRate = caFacts.actualSampleRateHz;
         activeDop = caFacts.dopActive;
+        reusedCoreAudioDevice = true;
         return true;
       }
+
+      reusedCoreAudioDevice = false;
 
       {
         std::lock_guard<std::mutex> lock(outMutex_);
@@ -681,8 +718,13 @@ class AudioEngineDaemon {
     MasteringResampler64 resampler;
     if (!activeDop) {
       resampler.configure(info.pcmSampleRateHz, actualOutRate);
-      dsp_.prepare(actualOutRate);
-      dsp_.resetState();
+      // 同采样率无缝切歌且复用同一 CoreAudio 设备时保留 IIR/卷积/保护器状态，避免曲目边界瞬态断裂
+      const bool preserveGaplessDspState =
+          job.isQueuedNext && reusedCoreAudioDevice && dsp_.isPreparedForSampleRate(actualOutRate);
+      if (!preserveGaplessDspState) {
+        dsp_.prepare(actualOutRate);
+        dsp_.resetState();
+      }
     }
 
     constexpr size_t kChunkFrames = 1024; // ~23 ms @ 44.1k -> ultra-low-latency PEQ/Loudness tuning!
@@ -974,7 +1016,7 @@ class AudioEngineDaemon {
           if (!pushProcessedBlock(procL, procR, procFrames)) return false;
         }
 
-        if (job.outputMode == "coreaudio" && !startedAudio && caOut.bufferedFrames() >= kChunkFrames) {
+        if (job.outputMode == "coreaudio" && !startedAudio && caOut.bufferedFrames() >= caOut.startupPrefillFrames()) {
           if (!caOut.start()) {
             emitError(job.sessionId, "启动 CoreAudio 硬件输出失败");
             return false;
@@ -991,7 +1033,7 @@ class AudioEngineDaemon {
       }
     }
 
-    // Natural EOF: flush MasteringResampler64 tail AND drain PartitionedConvolver64 4096-frame latency!
+    // Natural EOF: flush MasteringResampler64 tail AND drain PartitionedConvolver64 tail (when not gapless-chaining!)
     if (hitEof && !activeDop && !stopFlag_.load(std::memory_order_acquire) && !gTerminateRequested.load(std::memory_order_acquire)) {
       if (resampler.active()) {
         resampler.flush(resL, resR);
@@ -999,11 +1041,20 @@ class AudioEngineDaemon {
           if (!pushProcessedBlock(resL.data(), resR.data(), resL.size())) return false;
         }
       }
-      const size_t convLat = dsp_.latencyFrames();
-      if (convLat > 0) {
+      bool hasQueuedNext = false;
+      {
+        std::lock_guard<std::mutex> lock(outMutex_);
+        hasQueuedNext = nextGaplessJob_.has_value();
+      }
+      // 无下一首无缝队列时冲刷卷积器完整延迟与尾音；若正在无缝衔接则由下一首连续喂入以防插入静音缝隙
+      const size_t drainFrames = (job.outputMode == "coreaudio" && hasQueuedNext)
+                                     ? 0
+                                     : std::max(dsp_.latencyFrames(), dsp_.tailDrainFrames());
+      if (drainFrames > 0) {
         std::vector<double> zL(kChunkFrames, 0.0), zR(kChunkFrames, 0.0);
-        size_t remaining = convLat;
-        while (remaining > 0 && !stopFlag_.load(std::memory_order_acquire)) {
+        size_t remaining = drainFrames;
+        while (remaining > 0 && !stopFlag_.load(std::memory_order_acquire) &&
+               !gTerminateRequested.load(std::memory_order_acquire)) {
           const size_t take = std::min(remaining, kChunkFrames);
           std::fill(zL.begin(), zL.begin() + static_cast<ptrdiff_t>(take), 0.0);
           std::fill(zR.begin(), zR.begin() + static_cast<ptrdiff_t>(take), 0.0);
@@ -1056,7 +1107,8 @@ int runAnalyzeLoudness(int argc, char** argv) {
 
   AudioDecoder dec;
   std::string err;
-  if (!dec.openLocalFile(filePath, err, ffmpegPath)) {
+  // 传入 startMs 令 FFmpeg 管道一步到位定位 CUE 起点，避免先开 0ms 再 seek 二次拉起 FFmpeg
+  if (!dec.openLocalFile(filePath, err, ffmpegPath, startMs)) {
     std::cout << "{\"ok\":false,\"error\":" << json::escape(err) << "}\n";
     return 1;
   }
@@ -1109,8 +1161,15 @@ int runInspectIr(const std::string& wavPath) {
 
 int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
-  std::signal(SIGTERM, mousa::audio::handleSignal);
-  std::signal(SIGINT, mousa::audio::handleSignal);
+  {
+    // 使用 sigaction 且不设 SA_RESTART，确保 SIGTERM/SIGINT 立刻打断阻塞 stdin 读并释放 CoreAudio Hog Mode
+    struct sigaction sa{};
+    sa.sa_handler = mousa::audio::handleSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    ::sigaction(SIGTERM, &sa, nullptr);
+    ::sigaction(SIGINT, &sa, nullptr);
+  }
 
   if (argc >= 2) {
     const std::string arg1(argv[1]);
@@ -1132,8 +1191,10 @@ int main(int argc, char** argv) {
   mousa::audio::emitJsonLine(std::string("{\"event\":\"ready\",\"version\":") +
                              mousa::json::escape(mousa::audio::kEngineVersion) + "}");
 
+  std::string stdinBuf;
   std::string line;
-  while (!mousa::audio::gTerminateRequested.load(std::memory_order_acquire) && std::getline(std::cin, line)) {
+  while (!mousa::audio::gTerminateRequested.load(std::memory_order_acquire) &&
+         mousa::audio::readStdinLineInterruptible(stdinBuf, line)) {
     if (line.empty()) continue;
     mousa::json::Value cmd;
     mousa::json::Parser parser(line);

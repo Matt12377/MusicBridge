@@ -238,6 +238,51 @@ export function captureScanOriginSourceRemountWrite(db: DatabaseSync): { approve
     },
   }
 }
+/** 仅已完成扫描的派生快照追加(仅写 local_scan_snapshot_commits/chunks)；首末水位、精确写数及目录零写入均通过后才保留无关 origin 索引。 */
+export function captureScanOriginSnapshotWrite(db: DatabaseSync): { publish(expectedChanges: number): void } {
+  const index = currentScanOriginIndex(db, true), before = point(db), writes = index && writePoints.get(index)
+  const beforeScan = currentLocalAuditWritePoint(db, 'scan')
+  return {
+    publish(expectedChanges: number) {
+      if (!index) { if (!currentPureIndex(db)) pureIndexes.delete(db); return }
+      const actual = point(db), afterScan = currentLocalAuditWritePoint(db, 'scan')
+      if (!before || !actual || !writes || !beforeScan || !afterScan || db.isTransaction
+        || !ownsScanOriginIndex(db, index) || !Number.isSafeInteger(expectedChanges) || expectedChanges < 1) {
+        discardScanOriginIndex(db); return
+      }
+      const [changes, version, schema] = JSON.parse(before) as number[], after = JSON.parse(actual) as number[]
+      if (after[0] !== changes! + expectedChanges || after[1] !== version || after[2] !== schema
+        || !isLocalAuditWritePointCurrent(db, 'catalog', writes.catalog)
+        || afterScan.owner !== beforeScan.owner || afterScan.writes !== beforeScan.writes + expectedChanges) {
+        discardScanOriginIndex(db); return
+      }
+      publishScanOriginIndex(db, index)
+    },
+  }
+}
+/** 仅纯目录域合法写入(如 scanSettings/libraryManagement/lyrics/metadata override，不触碰任何 local_scan_* 表)；首末水位、精确写数及扫描域零写入均通过后才保留无关 origin 索引。 */
+export function captureScanOriginCatalogLedgerWrite(db: DatabaseSync): { publish(expectedChanges: number): void } {
+  const index = currentScanOriginIndex(db, true), before = point(db), writes = index && writePoints.get(index)
+  const beforeCatalog = currentLocalAuditWritePoint(db, 'catalog'), beforeScan = currentLocalAuditWritePoint(db, 'scan')
+  return {
+    publish(expectedChanges: number) {
+      if (!index) { if (!currentPureIndex(db)) pureIndexes.delete(db); return }
+      const actual = point(db), afterCatalog = currentLocalAuditWritePoint(db, 'catalog'), afterScan = currentLocalAuditWritePoint(db, 'scan')
+      if (!before || !actual || !writes || !beforeCatalog || !afterCatalog || !beforeScan || !afterScan || db.isTransaction
+        || !ownsScanOriginIndex(db, index) || !Number.isSafeInteger(expectedChanges) || expectedChanges < 1) {
+        discardScanOriginIndex(db); return
+      }
+      const [changes, version, schema] = JSON.parse(before) as number[], after = JSON.parse(actual) as number[]
+      if (after[0] !== changes! + expectedChanges || after[1] !== version || after[2] !== schema
+        || !isLocalAuditWritePointCurrent(db, 'scan', writes.scan)
+        || afterScan.owner !== beforeScan.owner || afterScan.writes !== beforeScan.writes
+        || afterCatalog.owner !== beforeCatalog.owner || afterCatalog.writes !== beforeCatalog.writes + expectedChanges) {
+        discardScanOriginIndex(db); return
+      }
+      publishScanOriginIndex(db, index)
+    },
+  }
+}
 export function scanOriginPositions(index: ScanOriginIndex, root: string, asset: string, track: string, relative: string, signature: string): readonly OriginPosition[] {
   return (index.entries.get(key(root, asset, track, relative, signature)) ?? []).map(ordinal => index.batches.get(ordinal)!)
 }

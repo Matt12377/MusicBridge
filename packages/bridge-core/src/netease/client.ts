@@ -235,7 +235,7 @@ interface NeteaseApiModule {
   login_qr_check(params: Record<string, unknown>): ApiResponse;
   login_status(params: Record<string, unknown>): ApiResponse;
   logout(params: Record<string, unknown>): ApiResponse;
-  search?(params: Record<string, unknown>): ApiResponse;
+  search?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
   artists?(params: Record<string, unknown>): ApiResponse;
   artist_detail?(params: Record<string, unknown>): ApiResponse;
   artist_desc?(params: Record<string, unknown>): ApiResponse;
@@ -247,18 +247,19 @@ interface NeteaseApiModule {
   song_like_check?(params: Record<string, unknown>): ApiResponse;
   user_account?(params: Record<string, unknown>): ApiResponse;
   recommend_songs?(params: Record<string, unknown>): ApiResponse;
-  user_playlist?(params: Record<string, unknown>): ApiResponse;
-  playlist_detail?(params: Record<string, unknown>): ApiResponse;
-  playlist_track_all?(params: Record<string, unknown>): ApiResponse;
+  user_playlist?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
+  playlist_detail?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
+  playlist_track_all?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
   lyric_new?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
   personalized?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
   album_new?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
   toplist?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
   personal_fm?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
-  simi_song?(params: Record<string, unknown>): ApiResponse;
-  simi_artist?(params: Record<string, unknown>): ApiResponse;
-  simi_playlist?(params: Record<string, unknown>): ApiResponse;
-  artist_top_song?(params: Record<string, unknown>): ApiResponse;
+  simi_song?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
+  simi_artist?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
+  simi_playlist?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
+  artist_top_song?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
+  playmode_intelligence_list?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
 }
 
 const NETEASE_AXIOS_POOLED = Symbol.for('music-bridge.netease.axios-pooled');
@@ -368,7 +369,7 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     });
     const providerApi = api ?? loadApi();
     const traced = process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? traceProviderApi(providerApi) : providerApi;
-    const readMethods = new Set(['search', 'search_suggest', 'artists', 'artist_detail', 'artist_desc', 'artist_album', 'album', 'likelist', 'song_like_check', 'user_account', 'recommend_songs', 'user_playlist', 'playlist_detail', 'playlist_track_all', 'song_detail', 'lyric_new', 'song_url_v1', 'personalized', 'album_new', 'toplist', 'personal_fm']);
+    const readMethods = new Set(['search', 'search_suggest', 'artists', 'artist_detail', 'artist_desc', 'artist_album', 'album', 'likelist', 'song_like_check', 'user_account', 'recommend_songs', 'user_playlist', 'playlist_detail', 'playlist_track_all', 'song_detail', 'lyric_new', 'song_url_v1', 'personalized', 'album_new', 'toplist', 'personal_fm', 'simi_song', 'simi_artist', 'simi_playlist', 'artist_top_song', 'playmode_intelligence_list']);
     const playbackMethods = new Set(['song_detail', 'lyric_new', 'song_url_v1']);
     const wrapped = new Map<PropertyKey, unknown>();
     this.api = new Proxy(traced, { get: (target, property, receiver) => {
@@ -679,10 +680,11 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     }
   }
 
-  async searchTracks(queryInput: string, pageInput: PageRequest): Promise<Page<TrackSummary>> {
+  async searchTracks(queryInput: string, pageInput: PageRequest, options?: NeteaseRequestOptions): Promise<Page<TrackSummary>> {
     const query = normalizeSearchQuery(queryInput);
     const page = normalizePageRequest(pageInput);
     this.requireCookie();
+    if (options?.signal?.aborted) throw libraryReadCancelled();
     const search = this.api.search;
     if (!search) throw this.libraryApiUnavailable();
     try {
@@ -692,14 +694,15 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
           type: 1,
           offset: page.offset,
           limit: page.limit,
-        }),
+        }, options),
         page,
       );
+      if (options?.signal?.aborted) throw libraryReadCancelled();
       // 搜索接口经常省略封面，只为当前页缺图歌曲批量补齐元数据。
       const missing = result.items.filter((track) => !track.artworkUrl);
       if (missing.length > 0) {
         try {
-          const details = parseTrackSummaries(await this.api.song_detail({ ids: missing.map((track) => track.id).join(',') }));
+          const details = parseTrackSummaries(await this.api.song_detail({ ids: missing.map((track) => track.id).join(',') }, options));
           const artwork = new Map(details.map((track) => [track.id, track.artworkUrl]));
           result.items = result.items.map((track) => {
             const artworkUrl = track.artworkUrl ?? artwork.get(track.id);
@@ -716,15 +719,16 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     }
   }
 
-  async searchArtists(queryInput: string, pageInput: PageRequest): Promise<Page<ArtistSummary>> {
+  async searchArtists(queryInput: string, pageInput: PageRequest, options?: NeteaseRequestOptions): Promise<Page<ArtistSummary>> {
     const query = normalizeSearchQuery(queryInput)
     const page = normalizePageRequest(pageInput)
     this.requireCookie()
+    if (options?.signal?.aborted) throw libraryReadCancelled()
     const search = this.api.search
     if (!search) throw this.libraryApiUnavailable()
     try {
       return parseArtistSearchPage(
-        await search({ keywords: query, type: 100, offset: page.offset, limit: page.limit }),
+        await search({ keywords: query, type: 100, offset: page.offset, limit: page.limit }, options),
         page,
       )
     } catch (error) {
@@ -877,17 +881,21 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     }
   }
 
-  async getUserPlaylists(): Promise<readonly PlaylistSummary[]> {
+  async getUserPlaylists(options?: NeteaseRequestOptions): Promise<readonly PlaylistSummary[]> {
     const cookie = this.requireCookie();
+    if (options?.signal?.aborted) throw libraryReadCancelled();
     try {
       const accountId = await this.getAccountId(cookie);
+      if (options?.signal?.aborted) throw libraryReadCancelled();
       const userPlaylist = this.api.user_playlist;
       if (!userPlaylist) throw this.libraryApiUnavailable();
       const lists = new Map<string, PlaylistSummary>();
       let offset = 0;
       while (true) {
-        const raw = await userPlaylist({ uid: accountId, limit: MAX_LIBRARY_PAGE_LIMIT, offset, cookie });
+        if (options?.signal?.aborted) throw libraryReadCancelled();
+        const raw = await userPlaylist({ uid: accountId, limit: MAX_LIBRARY_PAGE_LIMIT, offset, cookie }, options);
         if (this.requireCookie() !== cookie) throw this.libraryApiUnavailable();
+        if (options?.signal?.aborted) throw libraryReadCancelled();
         const page = parseUserPlaylistPage(raw, MAX_LIBRARY_PAGE_LIMIT, accountId);
         const before = lists.size;
         for (const item of page.items) lists.set(item.id, item);
@@ -939,7 +947,7 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     }
   }
 
-  async getDailyRecommendations(): Promise<DailyRecommendationsSnapshot> {
+  async getDailyRecommendations(options?: NeteaseRequestOptions): Promise<DailyRecommendationsSnapshot> {
     const cookie = this.requireCookie();
     const recommendSongs = this.api.recommend_songs;
     if (!recommendSongs) throw this.libraryApiUnavailable();
@@ -952,6 +960,7 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
       this.rememberTracks(result.tracks);
       return result;
     } catch (error) {
+      if (options?.signal?.aborted) throw error;
       if (error instanceof BridgeError) throw error;
       throw new BridgeError(
         'DAILY_RECOMMENDATIONS_UNAVAILABLE',
@@ -961,13 +970,13 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     }
   }
 
-  async getSimilarTracks(trackIdInput: string): Promise<readonly TrackSummary[]> {
+  async getSimilarTracks(trackIdInput: string, options?: NeteaseRequestOptions): Promise<readonly TrackSummary[]> {
     const trackId = normalizeTrackId(trackIdInput);
     const cookie = this.requireCookie();
     const simiSong = this.api.simi_song;
     if (!simiSong) return [];
     try {
-      const response = await simiSong({ id: trackId, cookie });
+      const response = await simiSong({ id: trackId, cookie }, options);
       const items = parseTrackSummaries(response);
       this.rememberTracks(items);
       return items;
@@ -976,13 +985,13 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     }
   }
 
-  async getSimilarArtists(artistIdInput: string): Promise<readonly ArtistSummary[]> {
+  async getSimilarArtists(artistIdInput: string, options?: NeteaseRequestOptions): Promise<readonly ArtistSummary[]> {
     const artistId = normalizeTrackId(artistIdInput);
     const cookie = this.requireCookie();
     const simiArtist = this.api.simi_artist;
     if (!simiArtist) return [];
     try {
-      const response = await simiArtist({ id: artistId, cookie }) as { body?: { artists?: unknown[] }; artists?: unknown[] };
+      const response = await simiArtist({ id: artistId, cookie }, options) as { body?: { artists?: unknown[] }; artists?: unknown[] };
       const rows = Array.isArray(response?.body?.artists)
         ? response.body.artists
         : Array.isArray(response?.artists)
@@ -1009,27 +1018,66 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     }
   }
 
-  async getSimilarPlaylists(trackIdInput: string): Promise<readonly PlaylistSummary[]> {
+  async getSimilarPlaylists(trackIdInput: string, options?: NeteaseRequestOptions): Promise<readonly PlaylistSummary[]> {
     const trackId = normalizeTrackId(trackIdInput);
     const cookie = this.requireCookie();
     const simiPlaylist = this.api.simi_playlist;
     if (!simiPlaylist) return [];
     try {
-      const response = await simiPlaylist({ id: trackId, cookie });
+      const response = await simiPlaylist({ id: trackId, cookie }, options);
       return parsePlaylistSummaries(response);
     } catch {
       return [];
     }
   }
 
-  async getArtistTopTracks(artistIdInput: string): Promise<readonly TrackSummary[]> {
+  async getArtistTopTracks(artistIdInput: string, options?: NeteaseRequestOptions): Promise<readonly TrackSummary[]> {
     const artistId = normalizeTrackId(artistIdInput);
     const cookie = this.requireCookie();
     const artistTopSong = this.api.artist_top_song;
     if (!artistTopSong) return [];
     try {
-      const response = await artistTopSong({ id: artistId, cookie });
+      const response = await artistTopSong({ id: artistId, cookie }, options);
       const items = parseTrackSummaries(response);
+      this.rememberTracks(items);
+      return items;
+    } catch {
+      return [];
+    }
+  }
+
+  async getHeartbeatList(
+    songIdInput: string,
+    playlistIdInput: string,
+    options?: NeteaseRequestOptions,
+  ): Promise<readonly TrackSummary[]> {
+    const songId = normalizeTrackId(songIdInput);
+    const playlistId = normalizeTrackId(playlistIdInput);
+    const cookie = this.requireCookie();
+    const intelligenceList = this.api.playmode_intelligence_list;
+    if (!intelligenceList) return [];
+    try {
+      const response = await intelligenceList({ id: songId, pid: playlistId, sid: songId, cookie }, options) as {
+        body?: { data?: unknown[] };
+        data?: unknown[];
+      };
+      const rawList = Array.isArray(response?.body?.data)
+        ? response.body.data
+        : Array.isArray(response?.data)
+          ? response.data
+          : [];
+      const songs: unknown[] = [];
+      for (const entry of rawList) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        if (rec.songInfo && typeof rec.songInfo === 'object') {
+          songs.push(rec.songInfo);
+        } else if (rec.id !== undefined) {
+          songs.push(rec);
+        }
+      }
+      if (songs.length === 0) return [];
+      const items = parseTrackSummaries({ body: { songs } });
       this.rememberTracks(items);
       return items;
     } catch {
@@ -1040,11 +1088,13 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
   async getPlaylist(
     playlistIdInput: string,
     pageInput: PageRequest,
+    options?: NeteaseRequestOptions,
   ): Promise<PlaylistDetail> {
     const playlistId = normalizeTrackId(playlistIdInput);
     if (playlistId.length > 128) throw new BridgeError('BAD_REQUEST', '歌单ID无效');
     const page = normalizePageRequest(pageInput);
     const cookie = this.requireCookie();
+    if (options?.signal?.aborted) throw libraryReadCancelled();
     const generation = this.accountGeneration;
     const groupKey = `${generation}:${playlistId}`;
     if (this.playlistReadCount >= this.maximumPlaylistReadSubscribers) throw new BridgeError('NETEASE_REQUEST_FAILED', '读取订阅预算已满');
@@ -1057,21 +1107,24 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     try {
       const base = await this.readPlaylistBase(playlistId, cookie, generation);
       assertLibraryReadCurrent();
+      if (options?.signal?.aborted) throw libraryReadCancelled();
       if (generation !== this.accountGeneration || group.acceptedPageScope !== base.pageScope) throw libraryReadCancelled();
       const reload = currentLibraryRead()?.cacheMode === 'reload';
       const tracks = await this.snapshotReads.read(`page:${generation}:${playlistId}:${base.pageScope}:${page.offset}:${page.limit}:${reload}`, () => generation === this.accountGeneration, async () => {
         let response: unknown;
         if (base.trackIds !== undefined) {
           const selectedIds = base.trackIds.slice(page.offset, page.offset + page.limit);
-          response = selectedIds.length ? await this.api.song_detail({ ids: selectedIds.join(','), cookie }) : { body: { code: 200, songs: [] } };
+          response = selectedIds.length ? await this.api.song_detail({ ids: selectedIds.join(','), cookie }, options) : { body: { code: 200, songs: [] } };
           assertLibraryReadCurrent();
+          if (options?.signal?.aborted) throw libraryReadCancelled();
           const items = orderTrackSummariesByIds(parseTrackSummaries(response), selectedIds);
           return { items, offset: page.offset, limit: page.limit, total: base.trackIds.length, hasMore: page.offset + page.limit < base.trackIds.length };
         }
         const playlistTrackAll = this.api.playlist_track_all;
         if (!playlistTrackAll) throw this.libraryApiUnavailable();
-        response = await playlistTrackAll({ id: playlistId, limit: page.limit, offset: page.offset, cookie });
+        response = await playlistTrackAll({ id: playlistId, limit: page.limit, offset: page.offset, cookie }, options);
         assertLibraryReadCurrent();
+        if (options?.signal?.aborted) throw libraryReadCancelled();
         return parsePlaylistTrackPage(response, page, base.header.trackCount);
       });
       assertLibraryReadCurrent();

@@ -262,16 +262,30 @@ export function createMobileBackend(options: {
         }
       }
       if (sourceKind === 'local') {
-        const budget = { deadlineAtMs: Date.now() + 10_000, signal };
+        const deadlineAtMs = Date.now() + 14_000;
         const mobileMatch = /^(?:mt|lt):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):[0-9a-f-]+$/iu.exec(sourceEntityId.trim());
         const lookupId = mobileMatch ? mobileMatch[1]! : sourceEntityId;
-        try {
-          const track = await catalog.resolveLocalTrack(lookupId, principal, budget);
-          return { track, beforeSend: () => rawAuth.assertCurrent(principal) };
-        } catch (error) {
-          if (error instanceof MobileServiceError && (error.status === 404 || error.status === 400)) return null;
-          throw error;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          current();
+          if (signal.aborted) throw new MobileServiceError(503, 'BUSY', true, 1000);
+          try {
+            const track = await catalog.resolveLocalTrack(lookupId, principal, { deadlineAtMs, signal });
+            return { track, beforeSend: () => rawAuth.assertCurrent(principal) };
+          } catch (error) {
+            if (error instanceof MobileServiceError && (error.status === 404 || error.status === 400)) return null;
+            const retryableConflict = error instanceof MobileServiceError
+              && ((error.status === 409 && error.code === 'SOURCE_CHANGED')
+                || (error.status === 503 && error.code === 'BUSY' && error.retryable === true));
+            const delayMs = error instanceof MobileServiceError && error.retryAfterMs !== undefined
+              ? Math.min(error.retryAfterMs, 400)
+              : 120;
+            if (!retryableConflict || attempt >= 2 || signal.aborted || Date.now() + delayMs + 500 >= deadlineAtMs) {
+              throw error;
+            }
+            await waitForRetry(delayMs, undefined, { signal });
+          }
         }
+        return null;
       }
       return null;
     },
@@ -315,7 +329,7 @@ export function createMobileBackend(options: {
       try {
       mobileCapabilitySync('main.current', () => { current(); if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY'); });
       const { operation, request } = input;
-      const catalogDeadlineAtMs = Date.now() + 10_000;
+      const catalogDeadlineAtMs = Date.now() + 13_500;
       const catalogReadBudget = { deadlineAtMs: catalogDeadlineAtMs, signal: input.signal };
       let principal: MobilePrincipal | null = null, body: unknown = null, status = 200, neteasePlayback = false;
       let providerTrackBeforeSend: (()=>Promise<void>) | undefined;

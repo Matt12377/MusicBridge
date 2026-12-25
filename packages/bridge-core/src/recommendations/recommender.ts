@@ -23,6 +23,7 @@ import {
 } from './audio-index.js';
 import { SEMANTIC_TAG_LABELS, type SemanticInsightLookup } from '../music-analysis/music-analysis-service.js';
 import type { LocalCatalogCandidateTrack, LocalCatalogRecallPort } from './local-catalog-reader.js';
+import type { Daily35CloudTasteBundle } from './cloud-taste.js';
 import {
   buildPersonalTasteModel,
   scoreCandidateAttributeFit,
@@ -170,6 +171,71 @@ export function isMojibakeText(input: string): boolean {
 const UNKNOWN_ARTIST_RE = /^(?:未知艺人|unknown(?:\s*artist)?|various(?:\s*artists)?)$/iu;
 const GENERIC_TRACK_TITLE_RE = /^(?:audio\s*)?(?:track|音轨|未知曲目|untitled)\s*#?\d*$/iu;
 const TRACK_PREFIX_TITLE_RE = /^(?:audio\s*)?(?:track|音轨)\s*#?\d+\s*[-–—:：]/iu;
+const FILLER_TRACK_TITLE_RE = /(?:^|[\s(\[（【「『《\-–—·•*～~_])(?:intro|interlude|outro|skit|prologue|epilogue|commentary|hidden\s*track|karaoke|instrumental|off\s*vocal|minus\s*one|tv\s*size|short\s*ver\.?|music\s*box|cd\s*image|伴奏|纯音乐版|消音版|八音盒|过场|序曲|尾声|旁白|念白|口白|试音|试音碟|测试音|测试碟)(?:$|[\s)\]）】」』》\-–—·•*～~_])/iu;
+const ALWAYS_FILLER_TITLE_RE = /^(?:intro|interlude|outro|skit|prologue|epilogue|cd\s*image|image|disc\s*\d+)$/iu;
+const RAW_IMAGE_OR_RELEASE_TITLE_RE = /(?:\.-\.\[|\((?:WAV|FLAC|APE|DSD|DFF|DSF|24[_/-]?96|24[_/-]?192)\)|(?:24-96|24bit|16bit|96khz|192khz)$|试音碟|测试碟)/iu;
+const CLASSICAL_OR_JAZZ_GENRES = new Set(['classical', 'jazz', 'soundtrack', 'ambient', 'new_age', 'world', 'traditional']);
+
+/** 识别明显专辑过场曲/电视短版/伴奏/测试音/整轨镜像名（用于探索与心动发现硬拦截；古典/爵士豁免序曲与长曲）。 */
+export function isFillerDiscoveryTrack(
+  rec: Pick<MousaRecordingSummary, 'title' | 'durationMs' | 'primaryGenre' | 'artists'>,
+): boolean {
+  const cleanTitle = rec.title.trim();
+  if (ALWAYS_FILLER_TITLE_RE.test(cleanTitle)) return true;
+  if (RAW_IMAGE_OR_RELEASE_TITLE_RE.test(cleanTitle) || rec.artists.some(a => RAW_IMAGE_OR_RELEASE_TITLE_RE.test(a))) {
+    return true;
+  }
+  const genre = rec.primaryGenre ? canonicalGenre(rec.primaryGenre) : undefined;
+  const isLongForm = Boolean(genre && CLASSICAL_OR_JAZZ_GENRES.has(genre));
+  if (!isLongForm) {
+    if (FILLER_TRACK_TITLE_RE.test(cleanTitle)) return true;
+    if (rec.durationMs && rec.durationMs > 0 && (rec.durationMs < 65_000 || rec.durationMs > 720_000)) return true;
+  }
+  return false;
+}
+
+/**
+ * 本地 14.5 万整张专辑曲库「反水歌 / 代表作」质量先验：
+ * - 抑制专辑过场曲（Intro / Interlude / Skit / 伴奏 / 非古典过短或超长音轨）；
+ * - 若用户红心绝大多数为人声（≥80%），对非古典/爵士纯器乐适度降权；
+ * - 若命中云端高口碑代表作或用户自建主题歌单共现，给予显著代表作加权。
+ */
+export function scoreTrackQualityPrior(
+  rec: Pick<MousaRecordingSummary, 'title' | 'workKey' | 'durationMs' | 'primaryGenre' | 'vocalType' | 'versionMarkers'>,
+  opts: {
+    representativeWorkKeys?: ReadonlySet<string>;
+    playlistCoWorkKeys?: ReadonlySet<string>;
+    userVocalPreferenceShare?: number;
+    hasLocalLosslessMatch?: boolean;
+  } = {},
+): number {
+  let factor = 1.0;
+  const genre = rec.primaryGenre ? canonicalGenre(rec.primaryGenre) : undefined;
+  const isLongFormGenre = Boolean(genre && CLASSICAL_OR_JAZZ_GENRES.has(genre));
+
+  if (!isLongFormGenre && FILLER_TRACK_TITLE_RE.test(rec.title)) {
+    factor *= 0.45;
+  }
+  if (rec.versionMarkers.includes('instrumental') && (opts.userVocalPreferenceShare ?? 0) >= 0.80 && !isLongFormGenre) {
+    factor *= 0.60;
+  } else if (rec.vocalType === 'instrumental' && (opts.userVocalPreferenceShare ?? 0) >= 0.85 && !isLongFormGenre) {
+    factor *= 0.78;
+  }
+  if (rec.durationMs && rec.durationMs > 0 && !isLongFormGenre) {
+    if (rec.durationMs < 75_000) factor *= 0.55;
+    else if (rec.durationMs > 660_000) factor *= 0.72;
+  }
+  if (opts.representativeWorkKeys?.has(rec.workKey)) {
+    factor *= 1.24;
+  }
+  if (opts.playlistCoWorkKeys?.has(rec.workKey)) {
+    factor *= 1.18;
+  }
+  if (opts.hasLocalLosslessMatch) {
+    factor *= 1.25;
+  }
+  return factor;
+}
 
 /** 拦截明显乱码、无标题占位符或无艺人无专辑的未整理音轨进入今日私藏。 */
 export function isSuspiciousDaily35Candidate(summary: MousaRecordingSummary): boolean {
@@ -269,6 +335,21 @@ function buildReasonText(draft: CandidateDraft, tier: MousaDaily35SlotTier, cold
   if (draft.channels.has('personal-co-listen') && (draft.coListenSessions ?? 0) >= 2) {
     return `你曾在 ${draft.coListenSessions} 次独立主动收听中把相关曲目一起听`;
   }
+  const hasLocalLossless = draft.preferredSource?.sourceKind === 'local'
+    || draft.recording.sources.some(s => s.sourceKind === 'local' && s.playable && !s.isCueSegment);
+  const localPrefix = hasLocalLossless ? '本地无损直放 · ' : '';
+  if (draft.channels.has('user-playlist-cooccurrence')) {
+    return `${localPrefix}${draft.reasonDetail ?? '来自你的主题歌单共现曲目'}`;
+  }
+  if (draft.channels.has('netease-daily')) {
+    return `${localPrefix}${draft.reasonDetail ?? '云端十年口味协同命中'}`;
+  }
+  if (draft.channels.has('netease-simi-song')) {
+    return `${localPrefix}${draft.reasonDetail ?? `与${seedRef}在听众歌单中高频共现`}`;
+  }
+  if (draft.channels.has('netease-artist-top') || draft.channels.has('netease-simi-artist')) {
+    return `${localPrefix}${draft.reasonDetail ?? `呼应${seedRef}审美圈层的高口碑代表作`}`;
+  }
   if (draft.channels.has('audio-neighbor') && hasAcoustic) {
     const detail = draft.reasonDetail ? ` · ${draft.reasonDetail}` : '';
     if (tier === 'explore') return `声音质感与${seedRef}有暗线呼应 · 跨方向探索${detail}`;
@@ -335,7 +416,11 @@ export async function generateDaily35Plan(options: {
   cooldownIds: ReadonlySet<string>;
   targetClient: 'desktop' | 'mobile' | 'roon';
   allowDesktopCueSegments?: boolean | undefined;
-  /** 彻底切断平台推荐：仅保留可选兼容签名，本函数绝不调用任何网易云相似/热门/歌单接口。 */
+  /** 可选只读云端协同口味信号（由 service 在显式启用且登录网易云时预采集注入；未注入时 100% 离线零外网）。 */
+  cloudTaste?: Daily35CloudTasteBundle | undefined;
+  /** 纯本地无损模式：过滤纯在线网易云候选，仅保留本地直放曲目（仍可用云端协同信号帮助选本地曲）。 */
+  localOnly?: boolean | undefined;
+  /** 保留可选兼容签名，本函数自身不发起任何网易云网络调用。 */
   netease?: unknown;
   localCatalog?: LocalCatalogRecallPort | undefined;
   audioIndex?: AudioIndexPort | undefined;
@@ -457,7 +542,7 @@ export async function generateDaily35Plan(options: {
     : new Map<string, Float32Array>();
 
   const personalTaste = buildPersonalTasteModel({
-    seeds: anchors.slice(0, 240),
+    seeds: anchors.slice(0, 480),
     recentEvents: personalEvents,
     lookupProfile: lookupAcousticProfile,
     embeddings: seedEmbeddings,
@@ -465,8 +550,46 @@ export async function generateDaily35Plan(options: {
   });
   await yieldToEventLoop();
 
-  const clusteredSeeds = selectSeedsFromClusters(personalTaste, anchors, 24);
-  const selectedSeeds = clusteredSeeds.slice(0, 10).map(x => x.seed);
+  // 统计用户红心的人声占比与高频 CLAP 语义标签，用于反水歌先验与语义一致加权
+  let vocalSampleTotal = 0;
+  let vocalTrackCount = 0;
+  const userSemanticTagCounts = new Map<string, number>();
+  for (const s of anchors.slice(0, 160)) {
+    const prof = lookupAcousticProfile(s.recording.recordingId, s);
+    const vType = s.recording.vocalType ?? prof?.vocalType;
+    if (vType && vType !== 'unknown') {
+      vocalSampleTotal += 1;
+      if (vType !== 'instrumental') vocalTrackCount += 1;
+    }
+    for (const tag of s.recording.moodTags ?? []) {
+      userSemanticTagCounts.set(tag, (userSemanticTagCounts.get(tag) ?? 0) + 1);
+    }
+    if (prof) {
+      const sem = semanticInsights?.bySourceId.get(prof.sourceEntityId)
+        ?? semanticInsights?.bySourceId.get(prof.localTrackId)
+        ?? semanticInsights?.byRecordingId.get(prof.recordingId);
+      for (const st of sem?.semanticTags ?? []) {
+        const lbl = SEMANTIC_TAG_LABELS[st];
+        if (lbl) userSemanticTagCounts.set(lbl, (userSemanticTagCounts.get(lbl) ?? 0) + 1);
+      }
+    }
+  }
+  const userVocalPreferenceShare = vocalSampleTotal >= 6 ? vocalTrackCount / vocalSampleTotal : 0;
+  const topUserSemanticTags = new Set(
+    [...userSemanticTagCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([tag]) => tag),
+  );
+  const clusterGenres = new Set(
+    personalTaste.clusters.map(c => c.genreHint).filter((g): g is string => Boolean(g)),
+  );
+  const clusterVocals = new Set(
+    personalTaste.clusters.map(c => c.vocalHint).filter((v): v is string => Boolean(v)),
+  );
+
+  const clusteredSeeds = selectSeedsFromClusters(personalTaste, anchors, 28);
+  const selectedSeeds = clusteredSeeds.slice(0, 12).map(x => x.seed);
   const acousticSeedPairs = clusteredSeeds.slice(0, 24);
   const seedClusterById = new Map<string, string>();
   for (const pair of clusteredSeeds) seedClusterById.set(pair.seed.recording.recordingId, pair.clusterId);
@@ -501,6 +624,7 @@ export async function generateDaily35Plan(options: {
     if (!opts?.returning && matchesHeartedSameRecording(summary)) return;
     if (!isPlayableForTarget(summary, targetClient, allowDesktopCue)) return;
     if (isSuspiciousDaily35Candidate(summary)) return;
+    if (!opts?.returning && isFillerDiscoveryTrack(summary)) return;
     if (opts?.dsp && opts.dsp.dynamicRangeDb >= 35) return;
     if (audioIndex?.isStudioDurationOutlier?.({
       title: summary.title,
@@ -870,6 +994,98 @@ export async function generateDaily35Plan(options: {
       }
     }
 
+    // --- 通道 0（本地优先 + 云端审美大脑）：把网易云协同过滤/自建歌单/代表作优先映射到本地 14.5 万无损原件 ---
+    if (options.cloudTaste && options.cloudTaste.candidates.length > 0) {
+      for (let idx = 0; idx < options.cloudTaste.candidates.length; idx += 1) {
+        const cc = options.cloudTaste.candidates[idx]!;
+        const ccDur = cc.track.durationMs && cc.track.durationMs > 0 ? cc.track.durationMs : undefined;
+        const localHit = localCatalog?.matchTrackToLocal?.({
+          title: cc.track.title,
+          artists: cc.track.artists,
+          ...(cc.track.album ? { album: cc.track.album } : {}),
+          ...(ccDur ? { durationMs: ccDur } : {}),
+        });
+
+        const neteaseRef: MousaRecordingSourceRef = {
+          sourceKind: 'netease',
+          sourceEntityId: cc.track.id,
+          playable: true,
+          isCueSegment: false,
+          ...(cc.track.artworkUrl ? { artworkUrl: cc.track.artworkUrl } : {}),
+          trackId: cc.track.id,
+        };
+
+        if (localHit) {
+          const localRef: MousaRecordingSourceRef = {
+            sourceKind: 'local',
+            sourceEntityId: localHit.trackId,
+            playable: localHit.playableDirect,
+            ...(localHit.editionLabel ? { editionLabel: localHit.editionLabel } : {}),
+            ...(localHit.audioFormat ? { audioFormat: localHit.audioFormat } : {}),
+            isCueSegment: localHit.isCueSegment,
+            trackId: localHit.trackId,
+          };
+          const acousticHit = audioIndex?.lookupBySourceEntityId?.(localHit.trackId)
+            ?? (!localHit.isCueSegment && localHit.relativePath ? audioIndex?.lookupByRelativePath?.(localHit.relativePath) : null)
+            ?? null;
+          // 先挂载本地无损源，再挂网易云源作为备用映射（合并到同一 recordingId）
+          store.upsertRecordingWithSource({
+            title: localHit.title,
+            artists: localHit.artists,
+            album: localHit.album ?? cc.track.album,
+            year: localHit.year,
+            durationMs: localHit.durationMs ?? ccDur,
+            artworkUrl: cc.track.artworkUrl,
+            ...localCatalog?.recordingTags?.(localHit.trackId),
+            source: neteaseRef,
+            nowMs,
+          });
+          const summary = store.upsertRecordingWithSource({
+            title: localHit.title,
+            artists: localHit.artists,
+            album: localHit.album ?? cc.track.album,
+            year: localHit.year,
+            durationMs: localHit.durationMs ?? ccDur,
+            artworkUrl: cc.track.artworkUrl,
+            ...localCatalog?.recordingTags?.(localHit.trackId),
+            source: localRef,
+            nowMs,
+          });
+          const isAdj = cc.channel === 'netease-simi-artist';
+          mergeCandidate(summary, cc.channel, cc.rank, cc.seedTitle ? { recordingId: cc.seedRecordingId, title: cc.seedTitle } : undefined, {
+            preferredSource: localRef,
+            ...(isAdj ? { adjacent: true } : {}),
+            ...(cc.reasonDetail ? { reasonDetail: cc.reasonDetail } : {}),
+            tags: [
+              localHit.audioFormat ? `本地 ${localHit.audioFormat}` : '本地无损',
+              ...(cc.evidenceTag ? [cc.evidenceTag] : []),
+            ],
+            ...(acousticHit ? { dsp: acousticHit.dsp, analysisState: 'current' as const } : { analysisState: 'metadata_only' as const }),
+          });
+        } else if (!options.localOnly) {
+          const summary = store.upsertRecordingWithSource({
+            title: cc.track.title,
+            artists: cc.track.artists,
+            album: cc.track.album,
+            durationMs: ccDur,
+            artworkUrl: cc.track.artworkUrl,
+            source: neteaseRef,
+            nowMs,
+          });
+          const isAdj = cc.channel === 'netease-simi-artist';
+          mergeCandidate(summary, cc.channel, cc.rank, cc.seedTitle ? { recordingId: cc.seedRecordingId, title: cc.seedTitle } : undefined, {
+            preferredSource: neteaseRef,
+            ...(isAdj ? { adjacent: true } : {}),
+            ...(cc.reasonDetail ? { reasonDetail: cc.reasonDetail } : {}),
+            tags: ['网易云补齐', ...(cc.evidenceTag ? [cc.evidenceTag] : [])],
+            analysisState: 'metadata_only',
+          });
+        }
+        if ((idx + 1) % 24 === 0) await yieldToEventLoop();
+      }
+      await yieldToEventLoop();
+    }
+
     // --- 通道 1：多兴趣簇 CLAP + DSP 声学近邻（带校准最低相关性门槛，不再盲取低分噪声） ---
     if (audioIndex && allAcousticSeedRefs.length > 0) {
       try {
@@ -928,7 +1144,7 @@ export async function generateDaily35Plan(options: {
     }
     await yieldToEventLoop();
 
-    // --- 通道 2：个人属性区间匹配（仅在有足够个人证据时启用低频/人声区间检索） ---
+    // --- 通道 2：个人属性区间匹配（降为辅助精排补充：上限收紧至 14 首且要求至少匹配兴趣簇的流派或人声，防止低频数值噪声刷屏） ---
     if (audioIndex?.queryByAttributeInterval && personalTaste.attributePreferences.length > 0) {
       const bassPref = personalTaste.attributePreferences.find(p => p.attribute === 'bass_weight' && (p.confidence === 'high' || p.confidence === 'medium'));
       const vocalPref = personalTaste.attributePreferences.find(p => p.attribute === 'vocal_prominence' && (p.confidence === 'high' || p.confidence === 'medium'));
@@ -941,19 +1157,25 @@ export async function generateDaily35Plan(options: {
             ...(vocalTypePref?.preferredCategory ? { vocalType: vocalTypePref.preferredCategory } : {}),
             allowCueSegments: allowDesktopCue,
             excludeRecordingIds: excludeForAcoustic,
-            limit: 60,
+            limit: 18,
             seedHash: dateSeedHash,
           });
           await yieldToEventLoop();
-          for (let idx = 0; idx < attrHits.length; idx += 1) {
+          let keptAttr = 0;
+          for (let idx = 0; idx < attrHits.length && keptAttr < 14; idx += 1) {
             const tr = attrHits[idx]!;
+            const trGenre = canonicalGenre(tr.primaryGenre);
+            if (clusterGenres.size > 0 && trGenre && !clusterGenres.has(trGenre)
+              && clusterVocals.size > 0 && tr.vocalType && !clusterVocals.has(tr.vocalType)) {
+              continue;
+            }
             const unknownArtist = !seedArtistKeys.has(primaryArtistKey(tr.artists));
             const topGenre = personalTaste.clusters[0]?.genreHint;
-            const crossesGenre = Boolean(topGenre && canonicalGenre(tr.primaryGenre) !== topGenre);
+            const crossesGenre = Boolean(topGenre && trGenre !== topGenre);
             registerAcousticTrack(
               tr,
               unknownArtist && crossesGenre ? 'bridge-exploration' : 'personal-attribute',
-              idx,
+              keptAttr++,
               undefined,
               {
                 adjacent: !crossesGenre,
@@ -1185,19 +1407,24 @@ export async function generateDaily35Plan(options: {
     fastSkips.set(name, (fastSkips.get(name) ?? 0) + n);
   }
 
-  // --- 多通道 RRF 融合 + 有界个人属性拟合（[0.85..1.15]） + 真实分组判定 ---
+  // --- 多通道 RRF 融合 + 有界个人属性拟合（[0.85..1.15]） + 反水歌质量先验 + 本地优先加权 ---
   const channelWeights: Partial<Record<MousaDaily35RecallChannel, number>> = {
-    'personal-return': 1.30,
+    'netease-daily': 1.62,
+    'netease-simi-song': 1.56,
+    'user-playlist-cooccurrence': 1.52,
     'audio-neighbor': 1.50,
+    'netease-artist-top': 1.40,
+    'netease-simi-artist': 1.34,
+    'personal-return': 1.32,
     'personal-co-listen': 1.32,
-    'personal-attribute': 1.18,
-    'acoustic-genre': 1.16,
-    'album-label-sibling': 1.05,
+    'album-label-sibling': 1.10,
     'recent-activity': 1.10,
-    'local-library-meta': 0.96,
-    'bridge-exploration': 0.92,
-    'local-deep-cut': 0.72,
-    exploration: 0.75,
+    'acoustic-genre': 1.04,
+    'local-library-meta': 0.92,
+    'bridge-exploration': 0.88,
+    'personal-attribute': 0.55,
+    'local-deep-cut': 0.58,
+    exploration: 0.65,
   };
 
   const preRanked: Array<{ draft: CandidateDraft; score: number; trueTier: MousaDaily35SlotTier }> = [];
@@ -1222,6 +1449,36 @@ export async function generateDaily35Plan(options: {
     );
     draft.attributeMatchedLabels = attrFit.matchedLabels;
     for (const lbl of attrFit.matchedLabels) draft.evidenceTags.add(lbl);
+
+    // 语义标签重合加权（CLAP 29.2 万语义标签与红心高频语义契合时温和加分）
+    let semanticBonus = 1.0;
+    if (topUserSemanticTags.size > 0) {
+      let overlap = 0;
+      for (const t of draft.recording.moodTags ?? []) {
+        if (topUserSemanticTags.has(t)) overlap += 1;
+      }
+      if (overlap >= 2) semanticBonus = 1.10;
+      else if (overlap === 1) semanticBonus = 1.05;
+    }
+
+    // 反水歌 / 代表作 / 本地无损优先质量先验（重温红心保持原分，不误伤用户主动收藏的纯音乐/短曲）
+    const hasLocalLosslessMatch = Boolean(
+      draft.preferredSource?.sourceKind === 'local'
+      || draft.recording.sources.some(s => s.sourceKind === 'local' && s.playable && !s.isCueSegment),
+    );
+    const isCloudOriginated = draft.channels.has('netease-daily')
+      || draft.channels.has('netease-simi-song')
+      || draft.channels.has('netease-simi-artist')
+      || draft.channels.has('netease-artist-top')
+      || draft.channels.has('user-playlist-cooccurrence');
+    const qualityPrior = draft.returning
+      ? (hasLocalLosslessMatch ? 1.12 : 1.0)
+      : scoreTrackQualityPrior(draft.recording, {
+          ...(options.cloudTaste?.representativeWorkKeys ? { representativeWorkKeys: options.cloudTaste.representativeWorkKeys } : {}),
+          ...(options.cloudTaste?.playlistCoWorkKeys ? { playlistCoWorkKeys: options.cloudTaste.playlistCoWorkKeys } : {}),
+          userVocalPreferenceShare,
+          hasLocalLosslessMatch: isCloudOriginated && hasLocalLosslessMatch,
+        });
 
     // 细粒度负反馈：仅对明确 <15s 秒切惩罚；单次快切只影响该曲，流派需 ≥3 首证据才温和降权
     let skipPenaltyFactor = 1.0;
@@ -1248,6 +1505,8 @@ export async function generateDaily35Plan(options: {
       (rrf + recentBoost + (draft.returning?.score ?? 0) * 0.005)
       * langBoost
       * attrFit.multiplier
+      * semanticBonus
+      * qualityPrior
       * skipPenaltyFactor
       * cooldownFactor
       + tieBreak;
@@ -1341,15 +1600,24 @@ export async function generateDaily35Plan(options: {
   });
 
   const rotationOffset = (dayOfYear(options.recommendationDate) + (options.refreshRevision ?? 0)) % 3;
+  // 若红心库丰厚（>=100 首）但 Mousa 内尚未积累回听/老歌重逢历史（repeat + rediscovery 均为 0），
+  // 将 3 席未用掉的熟悉配额回补给 heart_return（总熟悉托底 7 首），大幅提升老用户听感安全感。
+  const effectiveTargets = { ...targets };
+  if (trackHeartSeeds.length >= 100 && totals.repeat === 0 && totals.rediscovery === 0 && totals.heart_return >= 7) {
+    effectiveTargets.heart_return = Math.min(8, targets.heart_return + 3);
+    effectiveTargets.match = Math.max(6, targets.match - 1);
+    effectiveTargets.adjacent = Math.max(4, targets.adjacent - 1);
+    effectiveTargets.explore = Math.max(3, targets.explore - 1);
+  }
   const effectivePolicy: Daily35PolicyConfig = isColdStart
     ? { ...policy, maxPerPrimaryArtist: 1, maxPerAlbum: 1 }
     : policy;
   const reranked = selectDaily35WithMMR({
     candidates: rerankInputs,
-    policy: { ...effectivePolicy, targetExplore: targets.explore,
-      targetAdjacent: policy.targetAdjacent + policy.targetExplore - targets.explore,
-      targetUnheardMin: policy.targetCount - targets.heart_return - targets.repeat - targets.rediscovery },
-    targets,
+    policy: { ...effectivePolicy, targetExplore: effectiveTargets.explore,
+      targetAdjacent: policy.targetAdjacent + policy.targetExplore - effectiveTargets.explore,
+      targetUnheardMin: policy.targetCount - effectiveTargets.heart_return - effectiveTargets.repeat - effectiveTargets.rediscovery },
+    targets: effectiveTargets,
     rotationOffset,
   });
 

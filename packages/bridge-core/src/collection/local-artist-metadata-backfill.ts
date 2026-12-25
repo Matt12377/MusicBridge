@@ -34,6 +34,7 @@ export function createArtistMetadataBackfillCoordinator(options: {
 }) {
   let db: DatabaseSync | undefined, closing = false, automatic = false;
   let manuallyPaused = false, suspended = false;
+  let cachedCounts: { succeeded: number; failed: number; pending: number } | undefined;
   let active: Promise<ArtistMetadataBackfillStatus> | null = null, controller: AbortController | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined, phase: ArtistMetadataBackfillStatus['phase'] = 'idle';
   const check = () => { if (closing) throw new Error('艺人补读已关闭。'); options.assertCurrent(); };
@@ -71,16 +72,24 @@ export function createArtistMetadataBackfillCoordinator(options: {
       db = opened; return db;
     } catch (error) { opened.close(); throw error; }
   }
+  function readCounts(current: DatabaseSync): { succeeded: number; failed: number; pending: number } {
+    if (cachedCounts) return cachedCounts;
+    const counts = current.prepare("SELECT count(*) FILTER(WHERE status='succeeded') succeeded,count(*) FILTER(WHERE status='failed') failed,count(*) FILTER(WHERE status='pending') pending FROM entries").get()!;
+    cachedCounts = { succeeded: Number(counts.succeeded), failed: Number(counts.failed), pending: Number(counts.pending) };
+    return cachedCounts;
+  }
   function status(): ArtistMetadataBackfillStatus {
     const current = database(), progress = current.prepare('SELECT * FROM progress WHERE id=1').get()!;
-    const counts = current.prepare("SELECT count(*) FILTER(WHERE status='succeeded') succeeded,count(*) FILTER(WHERE status='failed') failed,count(*) FILTER(WHERE status='pending') pending FROM entries").get()!;
-    const enumerationComplete = progress.enumeration_complete === 1, failed = Number(counts.failed), pending = Number(counts.pending);
+    const counts = readCounts(current);
+    const enumerationComplete = progress.enumeration_complete === 1, failed = counts.failed, pending = counts.pending;
     const reported = manuallyPaused || suspended ? 'paused' : phase === 'running' ? phase : enumerationComplete ? failed || pending ? 'needs-attention' : 'completed' : phase;
-    return { phase: reported, cursor: Number(progress.cursor), succeeded: Number(counts.succeeded), failed, pending, enumerationComplete };
+    return { phase: reported, cursor: Number(progress.cursor), succeeded: counts.succeeded, failed, pending, enumerationComplete };
   }
   function notify(): void { try { options.onState?.(status()); } catch { /* 状态观察不改变原补读或关闭结果。 */ } }
   function save(candidate: ArtistMetadataBackfillCandidate, fingerprint: string, outcome: 'pending' | 'succeeded' | 'failed', code: string | null): void {
     const current = database();
+    const prevRow = cachedCounts ? current.prepare('SELECT status FROM entries WHERE track_id=?').get(candidate.track.id) : undefined;
+    const prevStatus = typeof prevRow?.status === 'string' ? prevRow.status as 'pending' | 'succeeded' | 'failed' : null;
     current.exec('BEGIN IMMEDIATE');
     try {
       current.prepare(`INSERT INTO entries VALUES(?,?,?,?,?,?) ON CONFLICT(track_id) DO UPDATE SET pin=excluded.pin,ordinal=excluded.ordinal,status=excluded.status,code=excluded.code,
@@ -90,7 +99,11 @@ export function createArtistMetadataBackfillCoordinator(options: {
       if (outcome !== 'pending') current.prepare('UPDATE progress SET cursor=?,enumeration_complete=0,owner_high_water=? WHERE id=1')
         .run(candidate.ordinal, options.collection.localCatalog.privateArtistSearchChanges(Number.MAX_SAFE_INTEGER).highWater);
       current.exec('COMMIT');
-    } catch (error) { current.exec('ROLLBACK'); throw error; }
+      if (cachedCounts && prevStatus !== outcome) {
+        if (prevStatus) cachedCounts[prevStatus] = Math.max(0, cachedCounts[prevStatus] - 1);
+        cachedCounts[outcome] += 1;
+      }
+    } catch (error) { cachedCounts = undefined; current.exec('ROLLBACK'); throw error; }
   }
   async function run(limit: number): Promise<ArtistMetadataBackfillStatus> {
     check(); const current = database(), progress = current.prepare('SELECT * FROM progress WHERE id=1').get()!;
@@ -105,21 +118,32 @@ export function createArtistMetadataBackfillCoordinator(options: {
     const page = options.collection.localCatalog.privateArtistMetadataBackfillCandidates(Number(progress.cursor), limit);
     controller = new AbortController(); phase = 'running'; notify();
     try {
-      const completeBatch: Array<{ candidate: ArtistMetadataBackfillCandidate; fingerprint: string }> = [];
+      const completeBatch: Array<{ candidate: ArtistMetadataBackfillCandidate; fingerprint: string; prevStatus: 'pending' | 'succeeded' | 'failed' | null; unchanged: boolean }> = [];
       const flushCompleteBatch = () => {
         if (!completeBatch.length) return;
         const hw = options.collection.localCatalog.privateArtistSearchChanges(Number.MAX_SAFE_INTEGER).highWater;
+        const dirty = completeBatch.filter(item => !item.unchanged);
         current.exec('BEGIN IMMEDIATE');
         try {
-          const upsert = current.prepare(`INSERT INTO entries VALUES(?,?,?,?,?,?) ON CONFLICT(track_id) DO UPDATE SET pin=excluded.pin,ordinal=excluded.ordinal,status=excluded.status,code=excluded.code,
-            attempts=CASE WHEN entries.pin=excluded.pin THEN entries.attempts+excluded.attempts ELSE excluded.attempts END`);
-          for (const item of completeBatch) {
-            upsert.run(item.candidate.track.id, item.fingerprint, item.candidate.ordinal, 'succeeded', null, 0);
+          if (dirty.length) {
+            const upsert = current.prepare(`INSERT INTO entries VALUES(?,?,?,?,?,?) ON CONFLICT(track_id) DO UPDATE SET pin=excluded.pin,ordinal=excluded.ordinal,status=excluded.status,code=excluded.code,
+              attempts=CASE WHEN entries.pin=excluded.pin THEN entries.attempts+excluded.attempts ELSE excluded.attempts END`);
+            for (const item of dirty) {
+              upsert.run(item.candidate.track.id, item.fingerprint, item.candidate.ordinal, 'succeeded', null, 0);
+            }
           }
           const last = completeBatch[completeBatch.length - 1]!;
           current.prepare('UPDATE progress SET cursor=?,enumeration_complete=0,owner_high_water=? WHERE id=1').run(last.candidate.ordinal, hw);
           current.exec('COMMIT');
-        } catch (error) { current.exec('ROLLBACK'); throw error; }
+          if (cachedCounts) {
+            for (const item of dirty) {
+              if (item.prevStatus !== 'succeeded') {
+                if (item.prevStatus) cachedCounts[item.prevStatus] = Math.max(0, cachedCounts[item.prevStatus] - 1);
+                cachedCounts.succeeded += 1;
+              }
+            }
+          }
+        } catch (error) { cachedCounts = undefined; current.exec('ROLLBACK'); throw error; }
         completeBatch.length = 0;
       };
       for (const candidate of page.items) {
@@ -129,7 +153,9 @@ export function createArtistMetadataBackfillCoordinator(options: {
         if (options.isBusy?.()) { flushCompleteBatch(); phase = 'paused'; return status(); }
         check(); const fingerprint = pin(candidate), saved = current.prepare('SELECT * FROM entries WHERE track_id=?').get(candidate.track.id);
         if (candidate.complete) {
-          completeBatch.push({ candidate, fingerprint }); continue;
+          const prevStatus = typeof saved?.status === 'string' ? saved.status as 'pending' | 'succeeded' | 'failed' : null;
+          const unchanged = prevStatus === 'succeeded' && saved?.pin === fingerprint && Number(saved?.ordinal) === candidate.ordinal && saved?.code === null;
+          completeBatch.push({ candidate, fingerprint, prevStatus, unchanged }); continue;
         }
         flushCompleteBatch();
         if (saved?.pin === fingerprint && saved.status === 'failed') {
@@ -205,9 +231,13 @@ export function createArtistMetadataBackfillCoordinator(options: {
     },
     /** 交互读取只暂借后台时段，不改变持久的人工暂停。 */
     async suspend(): Promise<ArtistMetadataBackfillStatus> {
-      check(); database(); suspended = true; return stopForPause();
+      check(); database();
+      const wasActive = active !== null || timer !== undefined;
+      suspended = true;
+      if (!wasActive) { phase = 'paused'; return status(); }
+      return stopForPause();
     },
-    resume(): void { check(); database(); suspended = false; if (!manuallyPaused) phase = 'idle'; schedule(0); },
+    resume(delay = 0): void { check(); database(); suspended = false; if (!manuallyPaused) phase = 'idle'; schedule(Math.max(0, delay)); },
     /** 只接受原Owner新发生的完成事件；快照回读和重启不生成恢复许可。 */
     async recoverAfterScan(job: Readonly<ScanJobRecord>, assertRecovered: () => void, options?: { preserveCursor?: boolean }): Promise<void> {
       check(); assertRecovered();
@@ -241,13 +271,14 @@ export function createArtistMetadataBackfillCoordinator(options: {
     async retryFailed(): Promise<void> {
       if (active) await active; check(); const current = database();
       current.exec("BEGIN IMMEDIATE; UPDATE entries SET status='pending' WHERE status='failed'; UPDATE progress SET cursor=0,enumeration_complete=0 WHERE id=1; UPDATE backfill_control SET manual_paused=0 WHERE id=1; COMMIT");
+      cachedCounts = undefined;
       manuallyPaused = false;
       phase = 'idle'; automatic = true; schedule(0);
     },
     async close(): Promise<void> {
       if (closing) return; closing = true; automatic = false;
       if (timer) clearTimeout(timer); timer = undefined; controller?.abort();
-      await active?.catch(() => undefined); db?.close(); db = undefined;
+      await active?.catch(() => undefined); cachedCounts = undefined; db?.close(); db = undefined;
     },
   };
 }

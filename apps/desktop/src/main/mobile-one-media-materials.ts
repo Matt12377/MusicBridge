@@ -1021,8 +1021,15 @@ function parseId3v2LyricsFromBuffer(tagBuf: Buffer): { syncedCandidates: string[
     let payload = body.subarray(pos, pos + frameSize);
     pos += frameSize;
 
+    // 跳过加密或压缩的 ID3v2 帧；v2.4 先去 unsync 再剥离 4 字节 Data Length Indicator（frameFlags2 & 0x01）
+    if (major === 4 && (frameFlags2 & 0x0c) !== 0) continue;
+    if (major === 3 && (frameFlags2 & 0xc0) !== 0) continue;
     if (major === 4 && (frameFlags2 & 0x02) !== 0) {
       payload = removeUnsync(payload);
+    }
+    if (major === 4 && (frameFlags2 & 0x01) !== 0) {
+      if (payload.length < 4) continue;
+      payload = payload.subarray(4);
     }
     if (payload.length > MAX_EMBEDDED_TEXT_BYTES) continue;
 
@@ -1059,6 +1066,16 @@ function parseId3v2LyricsFromBuffer(tagBuf: Buffer): { syncedCandidates: string[
       if (rows.length > 0) {
         rows.sort((a, b) => a.ms - b.ms);
         syncedCandidates.push(rows.map((r) => `${formatLrcTimestamp(r.ms)}${r.text}`).join('\n'));
+      }
+    } else if (frameId === 'TXXX' && payload.length >= 3) {
+      const enc = payload[0]!;
+      const wide = enc === 1 || enc === 2;
+      const descEnd = findNullTerminator(payload, 1, wide);
+      const desc = decodeId3Text(enc, payload.subarray(1, descEnd)).trim().toUpperCase();
+      if (desc === 'LYRICS' || desc === 'UNSYNCEDLYRICS' || desc === 'SYNCEDLYRICS') {
+        const textStart = Math.min(payload.length, descEnd + (wide ? 2 : 1));
+        const text = decodeId3Text(enc, payload.subarray(textStart)).replace(/\0+$/gu, '').trim();
+        if (text) plainCandidates.push(text);
       }
     }
   }
@@ -1119,27 +1136,42 @@ function extractRiffOrIffId3LyricsSync(
   fd: number,
   fileSize: number,
   bigEndian: boolean,
+  isRf64 = false,
 ): { syncedCandidates: string[]; plainCandidates: string[] } {
   let offset = 12;
+  let rf64DataSize: number | null = null;
   for (let i = 0; i < 256 && offset + 8 <= fileSize; i += 1) {
     const hdr = readSliceSync(fd, offset, 8, fileSize);
     if (!hdr || hdr.length < 8) break;
     const chunkId = hdr.subarray(0, 4).toString('latin1');
-    const chunkSize = bigEndian ? hdr.readUInt32BE(4) : hdr.readUInt32LE(4);
+    const rawSize = bigEndian ? hdr.readUInt32BE(4) : hdr.readUInt32LE(4);
     const dataOff = offset + 8;
     if (dataOff > fileSize) break;
+    if (isRf64 && !bigEndian && chunkId === 'ds64' && rawSize >= 28 && dataOff + 28 <= fileSize) {
+      const ds64 = readSliceSync(fd, dataOff, 28, fileSize);
+      if (ds64 && ds64.length >= 28) {
+        const big = ds64.readBigUInt64LE(8);
+        if (big <= BigInt(Number.MAX_SAFE_INTEGER)) rf64DataSize = Number(big);
+      }
+    }
+    const effectiveSize =
+      isRf64 && !bigEndian && chunkId === 'data' && rawSize === 0xffffffff && rf64DataSize !== null
+        ? rf64DataSize
+        : rawSize;
     if (
       (chunkId === 'id3 ' || chunkId === 'ID3 ') &&
-      chunkSize >= 10 &&
-      chunkSize <= MAX_EMBEDDED_METADATA_BYTES
+      effectiveSize >= 10 &&
+      effectiveSize <= MAX_EMBEDDED_METADATA_BYTES
     ) {
-      const payload = readSliceSync(fd, dataOff, chunkSize, fileSize);
+      const payload = readSliceSync(fd, dataOff, effectiveSize, fileSize);
       if (payload) return parseId3v2LyricsFromBuffer(payload);
       break;
     }
-    const padded = chunkSize + (chunkSize % 2);
-    if (padded < 0) break;
-    offset = dataOff + padded;
+    const padded = effectiveSize + (effectiveSize % 2);
+    if (!Number.isSafeInteger(padded) || padded < 0) break;
+    const next = dataOff + padded;
+    if (!Number.isSafeInteger(next) || next <= offset) break;
+    offset = next;
   }
   return { syncedCandidates: [], plainCandidates: [] };
 }
@@ -1258,9 +1290,10 @@ export function readEmbeddedLyricsCandidatesFromFileSync(realFilePath: string): 
       return results;
     }
 
-    // 3. RIFF WAVE ('RIFF'...'WAVE') with 'id3 '/'ID3 ' chunk
-    if (head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WAVE') {
-      const parsed = extractRiffOrIffId3LyricsSync(fd, st.size, false);
+    // 3. RIFF / RF64 WAVE ('RIFF'/'RF64'...'WAVE') with 'id3 '/'ID3 ' chunk
+    const headFour = head.subarray(0, 4).toString('latin1');
+    if ((headFour === 'RIFF' || headFour === 'RF64') && head.subarray(8, 12).toString('latin1') === 'WAVE') {
+      const parsed = extractRiffOrIffId3LyricsSync(fd, st.size, false, headFour === 'RF64');
       return [...parsed.syncedCandidates, ...parsed.plainCandidates];
     }
 

@@ -4,12 +4,18 @@
 #include "../loudness_analyzer.hpp"
 #include "../lpcm_stream_output.hpp"
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace mousa::audio;
@@ -1169,6 +1175,554 @@ void testProStudioToneParityAndSafety() {
   std::cout << "[PASS] 64-bit Pro Studio Tone (Direct Source bit-exact bypass, independent R128 leveling, full MSEB/Analog/SmartLimiter stack)\n";
 }
 
+void testFfmpegPipeConcurrentCancelNoDoubleClose(const std::string& tmpDir) {
+  const std::string spawnLog = tmpDir + "/mock_ffmpeg_spawns.log";
+  const std::string mockFfmpeg = tmpDir + "/mock_ffmpeg.sh";
+  const std::string oggPath = tmpDir + "/dummy_track.ogg";
+  const std::string apePath = tmpDir + "/dummy_24bit.ape";
+
+  // 创建最小测试源文件：有损 .ogg 与含真实 24-bit MAC 头部的 .ape
+  {
+    std::ofstream f(oggPath, std::ios::binary);
+    f << "OggS-dummy-content";
+  }
+  {
+    std::vector<uint8_t> ape(80, 0);
+    std::memcpy(ape.data(), "MAC ", 4);
+    ape[4] = 0x8C; ape[5] = 0x0F; // version 3980 (0x0F8C)
+    ape[8] = 52;                  // descriptorBytes = 52
+    ape[52 + 18] = 24;            // APE_HEADER bitsPerSample = 24
+    std::ofstream f(apePath, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(ape.data()), static_cast<std::streamsize>(ape.size()));
+  }
+
+  // 构造模拟 FFmpeg 脚本：记录拉起次数，向 stdout 写入合法 44 字节 WAV 头与 64 帧静音后阻塞等待取消
+  {
+    std::ofstream f(mockFfmpeg);
+    f << "#!/bin/sh\n"
+      << "echo spawn >> '" << spawnLog << "'\n"
+      << "printf 'RIFF\\377\\377\\377\\177WAVEfmt \\020\\000\\000\\000\\001\\000\\002\\000\\200\\273\\000\\000\\000\\334\\005\\000\\010\\000\\040\\000data\\377\\377\\377\\177'\n"
+      << "dd if=/dev/zero bs=512 count=1 2>/dev/null\n"
+      << "sleep 30\n";
+  }
+  ::chmod(mockFfmpeg.c_str(), 0755);
+
+  // 1. 验证有损 .ogg 不会误报 lossless=true / 24-bit
+  {
+    AudioDecoder dec;
+    std::string err;
+    if (!dec.openLocalFile(oggPath, err, mockFfmpeg)) {
+      std::cerr << "FAIL FFmpeg pipe open ogg: " << err << "\n";
+      std::exit(1);
+    }
+    const auto info = dec.info();
+    if (info.isLossless || info.sourceBitsPerSample != 0) {
+      std::cerr << "FAIL FFmpeg pipe misreported lossy ogg: lossless=" << info.isLossless
+                << " bits=" << info.sourceBitsPerSample << "\n";
+      std::exit(1);
+    }
+    dec.close();
+  }
+
+  // 2. 验证 CUE 起点 initialStartMs + setSegmentBounds 仅拉起 FFmpeg 一次，且 .ape 准确解析 24-bit lossless
+  std::remove(spawnLog.c_str());
+  {
+    AudioDecoder dec;
+    std::string err;
+    if (!dec.openLocalFile(apePath, err, mockFfmpeg, 5000)) {
+      std::cerr << "FAIL FFmpeg pipe open ape: " << err << "\n";
+      std::exit(1);
+    }
+    dec.setSegmentBounds(5000, 15000);
+    const auto info = dec.info();
+    if (!info.isLossless || info.sourceBitsPerSample != 24) {
+      std::cerr << "FAIL FFmpeg pipe ape metadata: lossless=" << info.isLossless
+                << " bits=" << info.sourceBitsPerSample << "\n";
+      std::exit(1);
+    }
+    dec.close();
+    std::ifstream lf(spawnLog);
+    int spawns = 0;
+    std::string ln;
+    while (std::getline(lf, ln)) {
+      if (!ln.empty()) ++spawns;
+    }
+    if (spawns != 1) {
+      std::cerr << "FAIL CUE FFmpeg spawned " << spawns << " times (expected 1)\n";
+      std::exit(1);
+    }
+  }
+
+  // 3. 多线程并发 cancel() + close()/析构压测：验证快速唤醒、零 double-close、不误关其他线程新开 FD
+  for (int iter = 0; iter < 8; ++iter) {
+    AudioDecoder dec;
+    std::string err;
+    if (!dec.openLocalFile(apePath, err, mockFfmpeg)) {
+      std::cerr << "FAIL FFmpeg pipe stress open iter=" << iter << ": " << err << "\n";
+      std::exit(1);
+    }
+    // 消费掉初始 64 帧，使下一次 readDoubleFrames 真正阻塞在 poll()
+    std::vector<double> l(64), r(64);
+    (void)dec.readDoubleFrames(l.data(), r.data(), 64);
+
+    std::atomic<bool> readerEntered{false};
+    std::atomic<bool> readerExited{false};
+    const int canaryFd = ::open("/dev/null", O_RDONLY);
+    assert(canaryFd >= 0);
+
+    std::thread reader([&]() {
+      std::vector<double> rl(512), rr(512);
+      readerEntered.store(true, std::memory_order_release);
+      (void)dec.readDoubleFrames(rl.data(), rr.data(), 512);
+      readerExited.store(true, std::memory_order_release);
+    });
+
+    while (!readerEntered.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread c1([&]() { dec.cancel(); });
+    std::thread c2([&]() { dec.cancel(); });
+    c1.join();
+    c2.join();
+    reader.join();
+    const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+    if (!readerExited.load(std::memory_order_acquire) || elapsedMs > 1000) {
+      std::cerr << "FAIL FFmpeg pipe cancel did not unblock promptly: elapsedMs=" << elapsedMs << "\n";
+      std::exit(1);
+    }
+    if (::fcntl(canaryFd, F_GETFD) == -1) {
+      std::cerr << "FAIL canaryFd was corrupted/closed during concurrent cancel()\n";
+      std::exit(1);
+    }
+    dec.close();
+    if (::fcntl(canaryFd, F_GETFD) == -1) {
+      std::cerr << "FAIL canaryFd was corrupted/closed during close()\n";
+      std::exit(1);
+    }
+    ::close(canaryFd);
+  }
+
+  std::remove(spawnLog.c_str());
+  std::remove(mockFfmpeg.c_str());
+  std::remove(oggPath.c_str());
+  std::remove(apePath.c_str());
+  std::cout << "[PASS] FFmpeg Pipe Concurrent Cancel/Close (zero double-close, prompt poll unblock, accurate lossy/APE metadata, single CUE spawn)\n";
+}
+
+void testFlac24BitAndAlacBitDepthDetection(const std::string& tmpDir) {
+  // 1. 生成真实 24-bit 96 kHz FLAC 并通过 AudioDecoder 解码校验 sourceBitsPerSample == 24
+  constexpr uint32_t kSr = 96000;
+  constexpr size_t kFrames = 1024;
+  std::vector<uint8_t> s24(kFrames * 6, 0);
+  FlacStreamEncoder enc;
+  enc.reset(kSr, kFrames);
+  std::vector<uint8_t> flacBytes;
+  enc.writeStreamHeader(flacBytes);
+  enc.encodeS24LE(s24.data(), kFrames, flacBytes);
+  enc.finish(flacBytes);
+
+  const std::string flacPath = tmpDir + "/test_24bit_detect.flac";
+  {
+    std::ofstream f(flacPath, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(flacBytes.data()), static_cast<std::streamsize>(flacBytes.size()));
+  }
+
+  AudioDecoder dec;
+  std::string err;
+  if (!dec.openLocalFile(flacPath, err)) {
+    std::cerr << "FAIL 24-bit FLAC open: " << err << "\n";
+    std::exit(1);
+  }
+  const auto info = dec.info();
+  dec.close();
+  std::remove(flacPath.c_str());
+
+  if (info.sourceBitsPerSample != 24 || !info.isLossless) {
+    std::cerr << "FAIL 24-bit FLAC expected sourceBitsPerSample=24 lossless=true, got bits="
+              << info.sourceBitsPerSample << " lossless=" << info.isLossless << "\n";
+    std::exit(1);
+  }
+
+  // 24-bit FLAC 输出到 16-bit DAC 时 Bit-Perfect 必须为 false，输出到 24-bit DAC 为 true
+  DspPipeline64 dsp;
+  DspConfig pd;
+  pd.pureDirect = true;
+  pd.softwareVolumeDb = 0.0;
+  dsp.prepare(kSr);
+  dsp.updateConfig(pd);
+  if (dsp.isBitPerfectOutput(false, info.sourceBitsPerSample, 16, info.isLossless) ||
+      !dsp.isBitPerfectOutput(false, info.sourceBitsPerSample, 24, info.isLossless)) {
+    std::cerr << "FAIL 24-bit FLAC bitPerfect check failed for 16-bit vs 24-bit output\n";
+    std::exit(1);
+  }
+
+  // 2. 验证带前置 ID3v2 标签的 24-bit FLAC 同样能准确解析 STREAMINFO 位深
+  std::vector<uint8_t> id3Flac;
+  id3Flac.insert(id3Flac.end(), {'I', 'D', '3', 3, 0, 0, 0, 0, 0, 32}); // 32-byte ID3v2 body
+  id3Flac.resize(10 + 32, 0);
+  id3Flac.insert(id3Flac.end(), flacBytes.begin(), flacBytes.end());
+  const std::string id3FlacPath = tmpDir + "/test_id3_24bit.flac";
+  {
+    std::ofstream f(id3FlacPath, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(id3Flac.data()), static_cast<std::streamsize>(id3Flac.size()));
+  }
+  LocalFileReader lr;
+  assert(lr.open(id3FlacPath, err));
+  const uint32_t id3Bits = AudioDecoder::parseFlacStreamInfoBitsPerSample(lr);
+  std::remove(id3FlacPath.c_str());
+  if (id3Bits != 24) {
+    std::cerr << "FAIL ID3v2-prefixed FLAC expected 24-bit got " << id3Bits << "\n";
+    std::exit(1);
+  }
+
+  // 3. 验证 ALAC mFormatFlags 位深映射（16 / 20 / 24 / 32）
+  if (AudioDecoder::bitsPerSampleFromAlacFlags(kAppleLosslessFormatFlag_16BitSourceData) != 16 ||
+      AudioDecoder::bitsPerSampleFromAlacFlags(kAppleLosslessFormatFlag_20BitSourceData) != 20 ||
+      AudioDecoder::bitsPerSampleFromAlacFlags(kAppleLosslessFormatFlag_24BitSourceData) != 24 ||
+      AudioDecoder::bitsPerSampleFromAlacFlags(kAppleLosslessFormatFlag_32BitSourceData) != 32 ||
+      AudioDecoder::bitsPerSampleFromAlacFlags(0) != 0) {
+    std::cerr << "FAIL ALAC mFormatFlags bit-depth mapping mismatch\n";
+    std::exit(1);
+  }
+  std::cout << "[PASS] 24-bit FLAC (raw + ID3v2) & ALAC 16/20/24/32-bit Detection + Bit-Perfect Guard\n";
+}
+
+void testProToneHfFlatnessProtectorAndGapless() {
+  // (a) 44.1 kHz 下 20 kHz 相对 1 kHz 线性/小信号高频频响验证（修复伪 2x 导致的 -5.7 dB 滚降 -> <= 0.2 dB 损耗）
+  constexpr uint32_t kSr44 = 44100;
+  constexpr size_t kN = 16384;
+  auto measureToneGainDb = [&](const ProToneParams& p, double freqHz, double amp) -> double {
+    ProToneDsp64 pt;
+    pt.prepare(kSr44);
+    pt.updateParams(p, 0.0);
+    pt.resetState();
+    std::vector<double> l(kN), r(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      l[i] = r[i] = amp * std::sin(2.0 * kPi * freqHz * static_cast<double>(i) / kSr44);
+    }
+    const double inDb = measureRmsDb(l, kN / 2);
+    pt.processInPlace(l.data(), r.data(), kN);
+    return measureRmsDb(l, kN / 2) - inDb;
+  };
+
+  for (uint32_t mode : {1U, 2U, 3U}) {
+    // drive = 0 -> 精确 0.00 dB 损耗
+    ProToneParams pZero;
+    pZero.present = true;
+    pZero.enabled = true;
+    pZero.levelMode = 1;
+    pZero.eqEnabled = false;
+    pZero.analogMode = mode;
+    pZero.analogDepth = 0.0;
+    const double g20Zero = measureToneGainDb(pZero, 20000.0, 0.03);
+    if (std::abs(g20Zero) > 0.05) {
+      std::cerr << "FAIL Analog mode=" << mode << " drive=0 20kHz gain=" << g20Zero << " dB\n";
+      std::exit(1);
+    }
+
+    // 极小驱动（0.04）+ 小信号（0.03）：对比 20 kHz 相对 1 kHz 滚降（Tape 自带固定宽带 makeup，故按 20k-1k 评估高频滚降）
+    ProToneParams pSmall = pZero;
+    pSmall.analogDepth = 0.04;
+    const double g1k = measureToneGainDb(pSmall, 1000.0, 0.03);
+    const double g20k = measureToneGainDb(pSmall, 20000.0, 0.03);
+    const double hfLossDb = g1k - g20k;
+    if (std::abs(hfLossDb) > 0.20) {
+      std::cerr << "FAIL Analog mode=" << mode << " 20kHz@44.1kHz relative HF loss=" << hfLossDb << " dB (> 0.2 dB)\n";
+      std::exit(1);
+    }
+  }
+  // 常规 Tube 50% 深度下，20 kHz 相对 1 kHz 仅存在设计的 -0.35 dB 柔和棚架，不再叠加 -5.7 dB 滚降
+  {
+    ProToneParams p;
+    p.present = true;
+    p.enabled = true;
+    p.levelMode = 1;
+    p.eqEnabled = false;
+    p.analogMode = 1;
+    p.analogDepth = 0.5;
+    const double g1k = measureToneGainDb(p, 1000.0, 0.02);
+    const double g20k = measureToneGainDb(p, 20000.0, 0.02);
+    if ((g20k - g1k) < -0.8) {
+      std::cerr << "FAIL Tube 50% 20kHz@44.1kHz dropped too far: " << (g20k - g1k) << " dB\n";
+      std::exit(1);
+    }
+  }
+  // Air Exciter 在 44.1 kHz 下通过 2x 半带抽取干净产生高频泛音且无 NaN/衰减异常
+  {
+    ProToneParams p;
+    p.present = true;
+    p.enabled = true;
+    p.levelMode = 1;
+    p.eqEnabled = false;
+    p.airAmount = 0.6;
+    const double g20k = measureToneGainDb(p, 20000.0, 0.05);
+    if (!std::isfinite(g20k) || g20k < 0.0) {
+      std::cerr << "FAIL Air Exciter 20kHz@44.1kHz unexpected loss: " << g20k << " dB\n";
+      std::exit(1);
+    }
+  }
+
+  // (b1) 1.5 ms 保护器 ON <-> OFF 平滑无爆音切换 + OFF 归零清空 lookBuf 防旧音频泄漏
+  {
+    ProToneDsp64 pt;
+    pt.prepare(kSr44);
+    ProToneParams onP;
+    onP.present = true;
+    onP.enabled = true;
+    onP.levelMode = 0;
+    onP.eqEnabled = true;
+    onP.bands[0] = {true, 0, 100.0, 2.0, 1.414};
+    pt.updateParams(onP, 0.0);
+    pt.resetState();
+
+    // 预热保护器并检测 ON -> OFF 跨块边界（每块 256 帧）最大相邻样点跳变
+    constexpr size_t kBlk = 256;
+    std::vector<double> l(kBlk), r(kBlk);
+    size_t sampleIdx = 0;
+    auto fill440 = [&](double amp) {
+      for (size_t i = 0; i < kBlk; ++i, ++sampleIdx) {
+        l[i] = r[i] = amp * std::sin(2.0 * kPi * 440.0 * static_cast<double>(sampleIdx) / kSr44);
+      }
+    };
+    for (int b = 0; b < 8; ++b) {
+      fill440(0.4);
+      pt.processInPlace(l.data(), r.data(), kBlk);
+    }
+
+    // 切换至 Direct Source OFF（触发 30 ms = 1323 帧交叉淡变，将在第 6 块中段结束）
+    ProToneParams offP = onP;
+    offP.enabled = false;
+    pt.updateParams(offP, 0.0);
+
+    double prevSample = l.back();
+    double maxStep = 0.0;
+    for (int b = 0; b < 12; ++b) {
+      fill440(0.4);
+      pt.processInPlace(l.data(), r.data(), kBlk);
+      for (size_t i = 0; i < kBlk; ++i) {
+        maxStep = std::max(maxStep, std::abs(l[i] - prevSample));
+        prevSample = l[i];
+      }
+    }
+    // 440 Hz @ 44.1 kHz、0.4 幅度正弦正常单步最大差约为 0.4 * 2*pi*440/44100 ≈ 0.025；若存在 1.5 ms 跳变将飙升至 > 0.35！
+    if (maxStep > 0.08) {
+      std::cerr << "FAIL Protector ON->OFF click detected: maxStep=" << maxStep << "\n";
+      std::exit(1);
+    }
+
+    // 残留音频泄漏检测：先在保护器 ON 下灌满强信号，再切 OFF 静音至淡变结束（触发 resetProtector），
+    // 最后在纯静音下重新切回 ON -> 输出必须严格全 0.0（零旧音频泄漏）！
+    pt.updateParams(onP, 0.0);
+    for (int b = 0; b < 10; ++b) {
+      fill440(0.9);
+      pt.processInPlace(l.data(), r.data(), kBlk);
+    }
+    pt.updateParams(offP, 0.0);
+    for (int b = 0; b < 10; ++b) {
+      std::fill(l.begin(), l.end(), 0.0);
+      std::fill(r.begin(), r.end(), 0.0);
+      pt.processInPlace(l.data(), r.data(), kBlk);
+    }
+    pt.updateParams(onP, 0.0);
+    double leakedMax = 0.0;
+    for (int b = 0; b < 10; ++b) {
+      std::fill(l.begin(), l.end(), 0.0);
+      std::fill(r.begin(), r.end(), 0.0);
+      pt.processInPlace(l.data(), r.data(), kBlk);
+      for (size_t i = 0; i < kBlk; ++i) {
+        leakedMax = std::max({leakedMax, std::abs(l[i]), std::abs(r[i])});
+      }
+    }
+    if (leakedMax > 1e-12) {
+      std::cerr << "FAIL Protector leaked stale audio after OFF->reset->ON: max=" << leakedMax << "\n";
+      std::exit(1);
+    }
+  }
+
+  // (b2) 单调队列次级峰值拦截测试（1.5 ms 窗内第 1 峰 2.0 + 45 样本后第 2 峰 1.6 均不得削波）
+  {
+    constexpr uint32_t kSr48 = 48000;
+    ProToneDsp64 pt;
+    pt.prepare(kSr48);
+    ProToneParams p;
+    p.present = true;
+    p.enabled = true;
+    p.levelMode = 0;
+    p.eqEnabled = false;
+    p.preampDb = 6.0; // ~2x 增益激活保护器
+    pt.updateParams(p, 0.0);
+    pt.resetState();
+
+    constexpr size_t kLen = 1024;
+    std::vector<double> l(kLen, 0.0), r(kLen, 0.0);
+    // 1.5 ms @ 48 kHz = 72 样本；在 100 放主峰、在 145（窗内）放次级峰
+    l[100] = r[100] = 1.0;
+    l[145] = r[145] = 0.8;
+    pt.processInPlace(l.data(), r.data(), kLen);
+    double peakOut = 0.0;
+    for (size_t i = 0; i < kLen; ++i) {
+      peakOut = std::max({peakOut, std::abs(l[i]), std::abs(r[i])});
+    }
+    if (peakOut > 0.996 || pt.getTelemetry().clippedSamples != 0) {
+      std::cerr << "FAIL Protector secondary peak breached ceiling: peakOut=" << peakOut << "\n";
+      std::exit(1);
+    }
+  }
+
+  // (c) Gapless 同采样率状态连续性验证：不调用 prepare/resetState 时两段拼接与整段处理逐样点一致
+  {
+    constexpr uint32_t kSr = 48000;
+    constexpr size_t kTotal = 8192;
+    constexpr size_t kSplit = 4096;
+    DspConfig cfg;
+    cfg.ditherMode = DitherMode::None;
+    cfg.peqEnabled = true;
+    cfg.headroomMode = HeadroomMode::Manual;
+    cfg.manualHeadroomDb = -2.0;
+    cfg.peqBands.push_back({true, PeqFilterType::Peaking, 120.0, 4.0, 1.5});
+
+    DspPipeline64 whole, gapless;
+    whole.prepare(kSr);
+    whole.updateConfig(cfg);
+    whole.resetState();
+
+    gapless.prepare(kSr);
+    gapless.updateConfig(cfg);
+    gapless.resetState();
+
+    std::vector<double> wL(kTotal), wR(kTotal), gL(kTotal), gR(kTotal);
+    for (size_t i = 0; i < kTotal; ++i) {
+      const double s = 0.35 * std::sin(2.0 * kPi * 120.0 * static_cast<double>(i) / kSr) +
+                       0.20 * std::cos(2.0 * kPi * 1500.0 * static_cast<double>(i) / kSr);
+      wL[i] = wR[i] = gL[i] = gR[i] = s;
+    }
+    whole.processInPlace(wL.data(), wR.data(), kTotal);
+
+    gapless.processInPlace(gL.data(), gR.data(), kSplit);
+    // 模拟同采样率无缝切换：isPreparedForSampleRate(48000) 为 true -> 跳过 prepare/resetState；换 96000 为 false
+    if (!gapless.isPreparedForSampleRate(kSr) || gapless.isPreparedForSampleRate(96000)) {
+      std::cerr << "FAIL isPreparedForSampleRate check\n";
+      std::exit(1);
+    }
+    gapless.processInPlace(gL.data() + kSplit, gR.data() + kSplit, kTotal - kSplit);
+
+    double maxDiff = 0.0;
+    for (size_t i = 0; i < kTotal; ++i) {
+      maxDiff = std::max({maxDiff, std::abs(wL[i] - gL[i]), std::abs(wR[i] - gR[i])});
+    }
+    if (maxDiff > 1e-12) {
+      std::cerr << "FAIL Gapless same-SR continuity residual=" << maxDiff << "\n";
+      std::exit(1);
+    }
+  }
+  std::cout << "[PASS] ProToneDsp64 (20kHz@44.1kHz <=0.2dB flat HF, click-free protector toggle, zero stale leak, monotonic deque, Gapless continuity)\n";
+}
+
+void testRoomCorrectionAutoHeadroomAndDopExclusions() {
+  // 1. 房间校正开启时 appliedLevelingDb 强制为 0，负值 volumeLevelingGainDb 不得抵扣 autoHeadroom
+  {
+    DspConfig rc;
+    rc.roomCorrection.enabled = true;
+    rc.roomCorrection.bypassed = false;
+    rc.roomCorrection.fixedHeadroomDb = 0.0;
+    rc.roomCorrection.leftBands.push_back({true, PeqFilterType::Peaking, 100.0, 4.0, 2.0, PeqChannel::Left});
+    rc.volumeLevelingEnabled = true;
+    rc.volumeLevelingGainDb = -8.0;
+
+    const double hrNoTp = DspPipeline64::computeAutoHeadroomDb(rc, 48000, 0.0);
+    if (hrNoTp > -4.8) {
+      std::cerr << "FAIL RoomCorrection autoHeadroom wrongly subtracted negative leveling: " << hrNoTp << " dB\n";
+      std::exit(1);
+    }
+
+    rc.hasSourceTruePeak = true;
+    rc.sourceTruePeakDb = -0.5;
+    const double hrWithTp = DspPipeline64::computeAutoHeadroomDb(rc, 48000, 0.0);
+    if (hrWithTp > -4.3) {
+      std::cerr << "FAIL RoomCorrection joint-TP autoHeadroom wrongly subtracted negative leveling: " << hrWithTp << " dB\n";
+      std::exit(1);
+    }
+  }
+
+  // 2. DoP 路由策略：Direct Source 独立音量平衡与 Pro Studio Tone 均不得被 DoP 静默吞掉
+  {
+    DspConfig base;
+    base.pureDirect = true;
+    base.softwareVolumeDb = 0.0;
+    base.studioTone.present = true;
+    base.studioTone.enabled = false;
+    base.volumeLevelingEnabled = false;
+    base.volumeLevelingGainDb = 0.0;
+
+    if (!shouldUseDopForDsp(base, true, true, true, 176400, 0)) {
+      std::cerr << "FAIL Pure Direct DSD with 0 leveling should allow DoP\n";
+      std::exit(1);
+    }
+
+    DspConfig withLeveling = base;
+    withLeveling.volumeLevelingEnabled = true;
+    withLeveling.volumeLevelingGainDb = -5.5;
+    if (shouldUseDopForDsp(withLeveling, true, true, true, 176400, 0)) {
+      std::cerr << "FAIL Direct Source volume leveling was swallowed by DoP!\n";
+      std::exit(1);
+    }
+
+    DspConfig withStudioTone = base;
+    withStudioTone.studioTone.enabled = true;
+    if (shouldUseDopForDsp(withStudioTone, true, true, true, 176400, 0)) {
+      std::cerr << "FAIL Studio Tone enabled was swallowed by DoP!\n";
+      std::exit(1);
+    }
+
+    DspConfig withRoomCorr = base;
+    withRoomCorr.roomCorrection.enabled = true;
+    if (shouldUseDopForDsp(withRoomCorr, true, true, true, 176400, 0)) {
+      std::cerr << "FAIL Room Correction was swallowed by DoP!\n";
+      std::exit(1);
+    }
+  }
+  std::cout << "[PASS] RoomCorrection Auto-Headroom (ignores bypassed leveling) & DoP Exclusions (leveling / studioTone / roomCorrection)\n";
+}
+
+void testLoudnessShortSilenceClampAndLongIrPeak() {
+  // 1. 短于 400 ms 的全静音、极低底噪及含 NaN 样本统一钳位至 -70.0 LUFS
+  for (int kind = 0; kind < 3; ++kind) {
+    EbuR128Analyzer an(48000, false);
+    std::vector<double> l(4800, 0.0), r(4800, 0.0); // 100 ms < 400 ms
+    if (kind == 1) {
+      for (size_t i = 0; i < l.size(); ++i) l[i] = r[i] = 1e-5 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / 48000.0);
+    } else if (kind == 2) {
+      l[10] = std::numeric_limits<double>::quiet_NaN();
+    }
+    an.process(l.data(), r.data(), l.size());
+    const auto res = an.finalize();
+    if (!std::isfinite(res.integratedLufs) || res.integratedLufs != -70.0 || !std::isfinite(res.truePeakDbtp)) {
+      std::cerr << "FAIL short silence kind=" << kind << " LUFS=" << res.integratedLufs << " TP=" << res.truePeakDbtp << "\n";
+      std::exit(1);
+    }
+  }
+
+  // 2. 长 IR（131072 样本，峰值位于 90000 处 > 旧上限 65536）频域峰值估计准确返回 ~+6 dB
+  WavIrData longIr;
+  longIr.sampleRateHz = 192000;
+  longIr.channels = 2;
+  longIr.ll.assign(131072, 0.0);
+  longIr.rr.assign(131072, 0.0);
+  longIr.ll[90000] = 2.0; // +6.02 dB 冲激位于 65536 之后
+  longIr.rr[90000] = 2.0;
+  const double peakDb = estimateIrMaxGainDb(longIr);
+  if (std::abs(peakDb - 6.0206) > 0.1) {
+    std::cerr << "FAIL Long IR (>65536) peak gain expected ~6.02 dB got " << peakDb << " dB\n";
+    std::exit(1);
+  }
+  std::cout << "[PASS] Short Silence (<400ms) -70.0 LUFS Clamp & Long IR (131072) Peak Gain (" << peakDb << " dB)\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1190,6 +1744,11 @@ int main(int argc, char** argv) {
   testRoomCorrectionIndependentLRPeqAndT01T02T04T06();
   testFlacStreamEncoderBitExactRoundTrip(tmpDir);
   testProStudioToneParityAndSafety();
+  testFfmpegPipeConcurrentCancelNoDoubleClose(tmpDir);
+  testFlac24BitAndAlacBitDepthDetection(tmpDir);
+  testProToneHfFlatnessProtectorAndGapless();
+  testRoomCorrectionAutoHeadroomAndDopExclusions();
+  testLoudnessShortSilenceClampAndLongIrPeak();
   std::cout << "ALL_NATIVE_AUDIO_ENGINE_TESTS=PASS\n";
   return 0;
 }

@@ -214,8 +214,11 @@ function parseMp3FrameFromBuffer(
   const srTableV2 = [22050, 24000, 16000];
   const brTableV1L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
   const brTableV2L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
-  const end = Math.min(buf.byteLength - 4, startOffset + 2048);
-  for (let i = Math.max(0, startOffset); i <= end; i++) {
+  const end = Math.min(buf.byteLength - 4, startOffset + MP3_POST_ID3_PEEK_BYTES);
+  // 优先跳过有限前置零字节填充，再在有界窗口内定位合法 MPEG Layer III 帧同步头
+  let scanStart = Math.max(0, startOffset);
+  while (scanStart <= end && buf[scanStart] === 0x00) scanStart += 1;
+  for (let i = scanStart; i <= end; i++) {
     const b0 = buf[i]!;
     const b1 = buf[i + 1]!;
     const b2 = buf[i + 2]!;
@@ -701,25 +704,30 @@ export function parseAudioHeaderBuffer(
 ): OneAudioHeaderSpecs | null {
   const hint = formatHint.trim().toUpperCase();
 
-  // 1. FLAC STREAMINFO (mandatory first metadata block, 42 bytes)
+  // 1. FLAC STREAMINFO (mandatory first metadata block, 42 bytes; also supports ID3v2-prefixed FLAC)
+  const id3FlacOffset = buf.byteLength >= 10 && buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33
+    ? (getId3v2AudioOffset(buf) ?? -1)
+    : 0;
   if (
-    buf.byteLength >= 42 &&
-    buf[0] === 0x66 &&
-    buf[1] === 0x4c &&
-    buf[2] === 0x61 &&
-    buf[3] === 0x43
+    id3FlacOffset >= 0 &&
+    id3FlacOffset + 42 <= buf.byteLength &&
+    buf[id3FlacOffset] === 0x66 &&
+    buf[id3FlacOffset + 1] === 0x4c &&
+    buf[id3FlacOffset + 2] === 0x61 &&
+    buf[id3FlacOffset + 3] === 0x43
   ) {
-    const blockType = buf[4]! & 0x7f;
-    const blockLen = (buf[5]! << 16) | (buf[6]! << 8) | buf[7]!;
+    const flacBuf = id3FlacOffset === 0 ? buf : buf.subarray(id3FlacOffset);
+    const blockType = flacBuf[4]! & 0x7f;
+    const blockLen = (flacBuf[5]! << 16) | (flacBuf[6]! << 8) | flacBuf[7]!;
     if (blockType === 0 && blockLen === 34) {
-      const b18 = buf[18]!;
-      const b19 = buf[19]!;
-      const b20 = buf[20]!;
-      const b21 = buf[21]!;
+      const b18 = flacBuf[18]!;
+      const b19 = flacBuf[19]!;
+      const b20 = flacBuf[20]!;
+      const b21 = flacBuf[21]!;
       const sampleRateHz = (b18 << 12) | (b19 << 4) | (b20 >>> 4);
       const channels = ((b20 >>> 1) & 0x07) + 1;
       const bitsPerSample = (((b20 & 0x01) << 4) | (b21 >>> 4)) + 1;
-      const totalSamples = (b21 & 0x0f) * 4_294_967_296 + buf.readUInt32BE(22);
+      const totalSamples = (b21 & 0x0f) * 4_294_967_296 + flacBuf.readUInt32BE(22);
       if (sampleRateHz > 0 && channels > 0 && bitsPerSample > 0) {
         const totalFrames = totalSamples > 0 && Number.isSafeInteger(totalSamples) ? totalSamples : null;
         const durationMs = totalFrames !== null ? Math.round((totalFrames / sampleRateHz) * 1000) : null;
@@ -1072,15 +1080,28 @@ export async function readOriginalAudioHeader(
     return mp4Outcome.kind === 'parsed' ? mp4Outcome.header : null;
   }
   const hintUpper = formatHint.trim().toUpperCase();
-  if ((hintUpper === 'MP3' || hintUpper === 'MPEG') && parsed === null) {
+  if (parsed === null) {
     const id3Offset = getId3v2AudioOffset(slice);
-    if (id3Offset !== null && id3Offset >= bytesRead && id3Offset < effectiveSize && id3Offset <= MAX_ID3V2_SKIP_BYTES) {
-      const peekLen = Math.min(MP3_POST_ID3_PEEK_BYTES, effectiveSize - id3Offset);
-      if (peekLen >= 4) {
-        const frameBuf = Buffer.allocUnsafe(peekLen);
-        const { bytesRead: fr } = await handle.read(frameBuf, 0, peekLen, id3Offset);
-        if (fr >= 4) {
-          return parseMp3FrameFromBuffer(frameBuf.subarray(0, fr), 0, id3Offset, effectiveSize);
+    if (id3Offset !== null && id3Offset < effectiveSize && id3Offset <= MAX_ID3V2_SKIP_BYTES) {
+      if (hintUpper === 'FLAC' || hintUpper === '') {
+        const flacPeekLen = Math.min(64, effectiveSize - id3Offset);
+        if (flacPeekLen >= 42) {
+          const flacBuf = Buffer.allocUnsafe(flacPeekLen);
+          const { bytesRead: fr } = await handle.read(flacBuf, 0, flacPeekLen, id3Offset);
+          if (fr >= 42 && flacBuf.subarray(0, 4).toString('ascii') === 'fLaC') {
+            const flacParsed = parseAudioHeaderBuffer(flacBuf.subarray(0, fr), 'FLAC', effectiveSize);
+            if (flacParsed) return flacParsed;
+          }
+        }
+      }
+      if ((hintUpper === 'MP3' || hintUpper === 'MPEG') && id3Offset >= bytesRead) {
+        const peekLen = Math.min(MP3_POST_ID3_PEEK_BYTES, effectiveSize - id3Offset);
+        if (peekLen >= 4) {
+          const frameBuf = Buffer.allocUnsafe(peekLen);
+          const { bytesRead: fr } = await handle.read(frameBuf, 0, peekLen, id3Offset);
+          if (fr >= 4) {
+            return parseMp3FrameFromBuffer(frameBuf.subarray(0, fr), 0, id3Offset, effectiveSize);
+          }
         }
       }
     }
@@ -1166,16 +1187,29 @@ export function probeOriginalAudioHeaderFromAuthorizedPathSync(
       }, st.size);
     }
     const hintUpper = formatHint.trim().toUpperCase();
-    if ((hintUpper === 'MP3' || hintUpper === 'MPEG') && parsed === null) {
+    if (parsed === null) {
       const id3Offset = getId3v2AudioOffset(slice);
-      if (id3Offset !== null && id3Offset >= bytesRead && id3Offset < st.size && id3Offset <= MAX_ID3V2_SKIP_BYTES) {
-        const peekLen = Math.min(MP3_POST_ID3_PEEK_BYTES, st.size - id3Offset);
-        if (peekLen >= 4) {
-          const frameBuf = Buffer.allocUnsafe(peekLen);
-          const fr = readSync(fd, frameBuf, 0, peekLen, id3Offset);
-          if (fr >= 4) {
-            const mp3Parsed = parseMp3FrameFromBuffer(frameBuf.subarray(0, fr), 0, id3Offset, st.size);
-            if (mp3Parsed) return { kind: 'parsed', header: mp3Parsed };
+      if (id3Offset !== null && id3Offset < st.size && id3Offset <= MAX_ID3V2_SKIP_BYTES) {
+        if (hintUpper === 'FLAC' || hintUpper === '') {
+          const flacPeekLen = Math.min(64, st.size - id3Offset);
+          if (flacPeekLen >= 42) {
+            const flacBuf = Buffer.allocUnsafe(flacPeekLen);
+            const fr = readSync(fd, flacBuf, 0, flacPeekLen, id3Offset);
+            if (fr >= 42 && flacBuf.subarray(0, 4).toString('ascii') === 'fLaC') {
+              const flacParsed = parseAudioHeaderBuffer(flacBuf.subarray(0, fr), 'FLAC', st.size);
+              if (flacParsed) return { kind: 'parsed', header: flacParsed };
+            }
+          }
+        }
+        if ((hintUpper === 'MP3' || hintUpper === 'MPEG') && id3Offset >= bytesRead) {
+          const peekLen = Math.min(MP3_POST_ID3_PEEK_BYTES, st.size - id3Offset);
+          if (peekLen >= 4) {
+            const frameBuf = Buffer.allocUnsafe(peekLen);
+            const fr = readSync(fd, frameBuf, 0, peekLen, id3Offset);
+            if (fr >= 4) {
+              const mp3Parsed = parseMp3FrameFromBuffer(frameBuf.subarray(0, fr), 0, id3Offset, st.size);
+              if (mp3Parsed) return { kind: 'parsed', header: mp3Parsed };
+            }
           }
         }
       }

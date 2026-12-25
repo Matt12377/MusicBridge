@@ -20,7 +20,7 @@ import type { ScanReadFacts, ScanFileState } from './local-scan-facts.js';
 import { METADATA_PARSER_VERSION, RUST_MEDIA_METADATA_PARSER_VERSION, CUE_HEADER_METADATA_PARSER_VERSION, CUE_INPUT_SCAN_VERSION } from '../library/metadata-reader-types.js';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
 import { SCAN_ORIGIN_INDEX_MAX_BYTES, createScanOriginIndex, currentScanOriginIndex, ownsScanOriginIndex, discardScanOriginIndex, addScanOriginBatch, publishScanOriginIndex, stageScanOriginIndex, scanOriginPositions, scanOriginIdentityPositions, scanOriginKey, scanOriginIdentityKey, scanSignatureIdentity, continueReadonlyQueueScanOrigins,
-  captureScanOriginIndexState, restoreScanOriginIndexState, type ScanOriginIndex, type ScanOriginIndexState } from './local-scan-origin-index.js';
+  captureScanOriginIndexState, restoreScanOriginIndexState, captureScanOriginSnapshotWrite, type ScanOriginIndex, type ScanOriginIndexState } from './local-scan-origin-index.js';
 import type { LocalWorkbenchDirectoryFactsRequest, LocalWorkbenchDirectoryFacts } from './local-library-workbench/read-service.js';
 import { catalogFileParametersBranch, type CatalogFileParametersBranchStage } from '../mobile/catalog-private-trace.js';
 import { areSourceRemountProvenSignatures, isSourceRemountEquivalentSignature, sourceRemountProofMatchesRoot } from '../recording/source-remount-proof.js';
@@ -255,7 +255,7 @@ export function isScanReadFacts(v: unknown): v is ScanReadFacts {
     || !Number.isSafeInteger(v.technical.channels) || (v.technical.channels as number) > 6
     || !finiteNonnegative(v.technical.durationSeconds) || v.technical.durationSeconds === 0)) return false;
   for (const cover of v.coverEvidence) if (!record(cover) || !closed(cover, ['mime', 'bytes', 'sha256', 'evidence'])
-    || !(cover.mime === 'image/png' || cover.mime === 'image/jpeg') || typeof cover.bytes !== 'number' || !Number.isSafeInteger(cover.bytes)
+    || !(cover.mime === 'image/png' || cover.mime === 'image/jpeg' || cover.mime === 'image/webp') || typeof cover.bytes !== 'number' || !Number.isSafeInteger(cover.bytes)
     || cover.bytes < 1 || cover.bytes > 16 * 1024 * 1024 || !hash(cover.sha256) || cover.evidence !== 'encoded-bytes-magic-and-digest') return false;
   const evidence = v.readEvidence;
   for (const key of ['bytesRead', 'readCalls', 'maxReadBytes', 'allocationBytes']) if (typeof evidence[key] !== 'number' || !Number.isSafeInteger(evidence[key]) || (evidence[key] as number) < 0) return false;
@@ -508,7 +508,8 @@ function rebuildScanOrigins(db: DatabaseSync, read: ScanAccess['read']): Promise
       const rows = read(current => {
         if (current !== db || !same()) throw new Error('扫描候选读取已过期。');
         // 每次关闭原语句后再让出；不跨异步边界保留SQLite游标或事务。
-        return db.prepare("SELECT rowid AS ordinal,id,job_id,request,result FROM local_scan_batches WHERE rowid>? AND phase='committed' ORDER BY rowid LIMIT 16").all(cursor);
+        // 仅拉取包含非复用项(reused:false)的已提交批，跳过纯 reused 历史批，避免大库重建耗费数分钟反序列化无候选 JSON。
+        return db.prepare("SELECT rowid AS ordinal,id,job_id,request,result FROM local_scan_batches WHERE rowid>? AND phase='committed' AND (instr(request,'\"reused\":false')>0 OR instr(request,'\"reused\": false')>0) ORDER BY rowid LIMIT 16").all(cursor);
       });
       if (!rows.length) break;
       read(current => {
@@ -1546,6 +1547,7 @@ export function createLocalScanStore(access: ScanAccess) {
           || verified.certificate.dataVersion !== before.version
           || !isLocalAuditWritePointCurrent(db, 'scan', verified.writes)
           || db.prepare('SELECT 1 FROM local_scan_snapshot_commits WHERE id=?').get(attemptId)) return undefined;
+        const originWrite = captureScanOriginSnapshotWrite(db);
         let consumed = false;
         return () => {
           if (consumed) return;
@@ -1561,6 +1563,7 @@ export function createLocalScanStore(access: ScanAccess) {
               || db.prepare('SELECT count(*) n FROM local_scan_snapshot_chunks WHERE snapshot_id=?').get(attemptId)?.n !== chunkCount
               || !equal(after, localAlbumScanPoint(db))) return;
             publishScanAudit(db, verified.certificate);
+            originWrite.publish(1 + chunkCount);
           } catch { /* 缓存不可用时保留扫描回执，重开走完整核验。 */ }
         };
       });
@@ -1607,7 +1610,9 @@ export function createLocalScanStore(access: ScanAccess) {
           let originFailure: CatalogFileParametersBranchStage = 'owner.item.file-parameters.null.origin-none';
           const fallbackOrigins = db.prepare(`SELECT b.request,j.data AS job_data FROM local_scan_batches b
             JOIN local_scan_jobs j ON j.id=b.job_id JOIN json_each(b.result,'$.files') f
-            WHERE b.phase='committed' AND j.library_root_id=@root AND instr(b.result,@track)>0
+            WHERE b.phase='committed' AND j.library_root_id=@root
+              AND (instr(b.request,'"reused":false')>0 OR instr(b.request,'"reused": false')>0)
+              AND instr(b.result,@track)>0
               AND json_extract(f.value,'$.outcome')='accepted'
               AND json_extract(f.value,'$.assetId')=@asset AND json_extract(f.value,'$.trackId')=@track
               AND json_extract(f.value,'$.relative')=@relative
@@ -1771,12 +1776,13 @@ export function createLocalScanStore(access: ScanAccess) {
             }
           } else {
             void rebuildScanOrigins(db, access.read);
+            const nonReusedRequestPredicate = `(instr(b.request,'"reused":false')>0 OR instr(b.request,'"reused": false')>0)`;
             if (item.reused && hasValidRemountProof) {
-              // 无索引时合并一次 instr(@asset) 有界扫描，同时核对精确签名与已证实重挂来源，避免两次全表扫描。
+              // 无索引时合并一次 instr(@asset) 有界扫描，先按短 request 剪掉纯 reused 历史批，同时核对精确签名与已证实重挂来源。
               scannedOriginHistory = true;
               const combinedSql = `SELECT b.request,j.data AS job_data,json_extract(f.value,'$.signature') AS matched_signature FROM local_scan_batches b
                 JOIN local_scan_jobs j ON j.id=b.job_id JOIN json_each(b.result,'$.files') f
-                WHERE b.phase='committed' AND j.library_root_id=@root AND instr(b.result,@asset)>0
+                WHERE b.phase='committed' AND j.library_root_id=@root AND ${nonReusedRequestPredicate} AND instr(b.result,@asset)>0
                   AND json_extract(f.value,'$.assetId')=@asset AND json_extract(f.value,'$.trackId')=@track
                   AND json_extract(f.value,'$.relative')=@relative
                   AND json_extract(b.request,'$.items[' || f.key || '].reused')=0
@@ -1791,7 +1797,7 @@ export function createLocalScanStore(access: ScanAccess) {
                 if (ledgerAssetMismatch) break;
               }
             } else {
-              const origins = db.prepare(`${originSql} AND instr(b.result,@asset)>0 ORDER BY b.rowid DESC LIMIT 200`).iterate(originBindings);
+              const origins = db.prepare(`${originSql} AND ${nonReusedRequestPredicate} AND instr(b.result,@asset)>0 ORDER BY b.rowid DESC LIMIT 200`).iterate(originBindings);
               for (const origin of origins) {
                 if (provesOrigin(origin)) { provenCurrent = true; break; }
                 if (ledgerAssetMismatch) break;
@@ -1908,7 +1914,7 @@ export function createLocalScanStore(access: ScanAccess) {
               }
             }
             if (!provenCurrent && !ledgerAssetMismatch && !checkedIndexed) {
-              const identityOrigins = db.prepare(`${identityOriginSql} AND instr(b.result,@asset)>0 ORDER BY b.rowid DESC LIMIT 200`)
+              const identityOrigins = db.prepare(`${identityOriginSql} AND (instr(b.request,'"reused":false')>0 OR instr(b.request,'"reused": false')>0) AND instr(b.result,@asset)>0 ORDER BY b.rowid DESC LIMIT 200`)
                 .iterate({ root: root.id, asset: asset.id, track: trackId, relative: locator.relative });
               for (const origin of identityOrigins) {
                 if (provesIdentityAsset(origin)) { provenCurrent = true; break; }

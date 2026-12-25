@@ -4,6 +4,11 @@ import type {
   MousaDaily35Item,
   MousaFeedbackEventInput,
   MousaFeedbackResult,
+  MousaHeartbeatFeedbackResult,
+  MousaHeartbeatFeedbackSignal,
+  MousaHeartbeatMode,
+  MousaHeartbeatNextResult,
+  MousaHeartbeatSessionBatch,
   MousaHeartPlaylistPage,
   MousaHeartSourceKind,
   MousaHeartToggleRequest,
@@ -23,6 +28,8 @@ import type { SemanticInsightLookup } from '../music-analysis/music-analysis-ser
 import type { LocalFavoriteRepository } from '../favorites/repository.js';
 import type { NeteasePort } from '../netease/types.js';
 import { BridgeError } from '../shared/errors.js';
+import { collectDaily35CloudTasteSignals } from './cloud-taste.js';
+import { HeartbeatRadioEngine } from './heartbeat.js';
 import type { LocalCatalogRecallPort } from './local-catalog-reader.js';
 import { buildLocalChannelPlaylist } from './local-channel-recommender.js';
 import { buildPersonalTasteModel } from './personal-taste.js';
@@ -51,6 +58,8 @@ export interface MousaDaily35ServiceOptions {
   /** Audit #20: Optional async identity resolver invoked before archiving when domain is `netease:pending-identity`. */
   ensureAccountIdentity?: () => Promise<void>;
   netease?: NeteasePort;
+  /** 显式开启只读网易云协同口味融合与 v3 策略（默认 false，确保单测与离线隔离环境严格零外网）。 */
+  enableCloudTaste?: boolean;
   localFavorites?: LocalFavoriteRepository;
   getMobileFavoritesSnapshot?: (accountDomain: string) => Promise<readonly MobileFavoritesSnapshotItem[]>;
   localCatalog?: LocalCatalogRecallPort;
@@ -108,15 +117,21 @@ export class MousaDaily35Service {
   private readonly store: RecommendationsStore;
   private readonly getAccountDomain: () => string;
   private readonly ensureAccountIdentity: (() => Promise<void>) | undefined;
+  private readonly netease: NeteasePort | undefined;
+  private readonly enableCloudTaste: boolean;
+  private readonly neteaseRecallBudgetMs: number | undefined;
+  private readonly neteasePerCallTimeoutMs: number | undefined;
   private readonly localCatalog: LocalCatalogRecallPort | undefined;
   private readonly audioIndex: AudioIndexPort | undefined;
   private readonly getSemanticInsights: (() => SemanticInsightLookup | null | undefined) | undefined;
   private readonly allowDesktopCueSegments: boolean;
   private readonly now: () => number;
+  private readonly heartbeatEngine: HeartbeatRadioEngine;
   private readonly localChannelCache = new Map<string, { playlist: MousaLocalChannelPlaylist; seedSalt: number }>();
   private readonly localChannelPreviewsCache = new Map<string, { fetchedAt: number; result: MousaLocalChannelPreviewsResult }>();
   private readonly inFlightChannelPreviews = new Map<string, Promise<MousaLocalChannelPreviewsResult>>();
   private readonly profileSummaryCache = new Map<string, { fetchedAt: number; indexVersion: string | undefined; summary: MousaTasteProfileSummary }>();
+  private readonly localOnlyIssuesCache = new Map<string, { fetchedAt: number; issue: MousaDaily35Issue }>();
 
   // 按 (accountDomain, recommendationDate) 单飞，确保 Mac 与 iPhone 并发首取拿到同一期、同顺序
   private readonly inFlightIssues = new Map<string, Promise<MousaDaily35Issue>>();
@@ -125,16 +140,36 @@ export class MousaDaily35Service {
     this.store = options.store;
     this.getAccountDomain = options.getAccountDomain;
     this.ensureAccountIdentity = options.ensureAccountIdentity;
+    this.enableCloudTaste = options.enableCloudTaste === true;
+    this.netease = this.enableCloudTaste ? options.netease : undefined;
+    this.neteaseRecallBudgetMs = options.neteaseRecallBudgetMs;
+    this.neteasePerCallTimeoutMs = options.neteasePerCallTimeoutMs;
     this.localCatalog = options.localCatalog;
     this.audioIndex = options.audioIndex;
     this.getSemanticInsights = options.getSemanticInsights;
     this.allowDesktopCueSegments = options.allowDesktopCueSegments ?? false;
     this.now = options.now ?? (() => Date.now());
+    this.heartbeatEngine = new HeartbeatRadioEngine({
+      store: this.store,
+      localCatalog: this.localCatalog,
+      audioIndex: this.audioIndex,
+      getSemanticInsights: this.getSemanticInsights,
+      netease: this.netease,
+      enableCloudTaste: this.enableCloudTaste,
+      allowDesktopCueSegments: this.allowDesktopCueSegments,
+      enrichRecording: rec => this.enrichRecordingArtwork(rec),
+      now: this.now,
+    });
+  }
+
+  private get targetPolicyVersion(): string {
+    return this.enableCloudTaste ? 'daily35-radar-v3.0' : DEFAULT_DAILY35_POLICY.policyVersion;
   }
 
   invalidateLocalChannelCache(): void {
     this.localChannelCache.clear();
     this.localChannelPreviewsCache.clear();
+    this.localOnlyIssuesCache.clear();
   }
 
   /**
@@ -412,16 +447,50 @@ export class MousaDaily35Service {
     };
   }
 
+  private upgradeIssueItemLocalFirst(item: MousaDaily35Item): MousaDaily35Item {
+    if (!this.enableCloudTaste || !this.localCatalog?.matchTrackToLocal) return item;
+    if (item.recording.sources.some(s => s.sourceKind === 'local' && s.playable)) return item;
+    const hit = this.localCatalog.matchTrackToLocal({
+      title: item.recording.title,
+      artists: item.recording.artists,
+      ...(item.recording.album ? { album: item.recording.album } : {}),
+      ...(item.recording.durationMs ? { durationMs: item.recording.durationMs } : {}),
+      versionMarkers: item.recording.versionMarkers,
+    });
+    if (!hit) return item;
+    const localSrc: MousaRecordingSourceRef = {
+      sourceKind: 'local',
+      sourceEntityId: hit.trackId,
+      trackId: hit.trackId,
+      playable: hit.playableDirect,
+      isCueSegment: hit.isCueSegment,
+      ...(hit.audioFormat ? { audioFormat: hit.audioFormat } : {}),
+      ...(hit.editionLabel ? { editionLabel: hit.editionLabel } : {}),
+    };
+    return {
+      ...item,
+      recording: {
+        ...item.recording,
+        sources: [localSrc, ...item.recording.sources],
+        ...(item.recording.localArtworkHash || !hit.artworkContentHash ? {} : { localArtworkHash: hit.artworkContentHash }),
+      },
+    };
+  }
+
   private enrichIssueArtwork(issue: MousaDaily35Issue): MousaDaily35Issue {
-    if (!issue.items.length || (!this.localCatalog?.resolveTrackArtworkHash && !this.localCatalog?.resolveByRelativePath)) {
+    const canLocalUpgrade = this.enableCloudTaste && issue.policyVersion === 'daily35-radar-v3.0' && Boolean(this.localCatalog?.matchTrackToLocal);
+    if (!issue.items.length || (!canLocalUpgrade && !this.localCatalog?.resolveTrackArtworkHash && !this.localCatalog?.resolveByRelativePath)) {
       return issue;
     }
     return {
       ...issue,
-      items: issue.items.map(item => ({
-        ...item,
-        recording: this.enrichRecordingArtwork(item.recording, !!item.radarKind),
-      })),
+      items: issue.items.map(item => {
+        const enriched: MousaDaily35Item = {
+          ...item,
+          recording: this.enrichRecordingArtwork(item.recording, !!item.radarKind),
+        };
+        return canLocalUpgrade ? this.upgradeIssueItemLocalFirst(enriched) : enriched;
+      }),
     };
   }
 
@@ -520,11 +589,14 @@ export class MousaDaily35Service {
     targetClient?: 'desktop' | 'mobile' | 'roon' | undefined;
     skipExternalSync?: boolean | undefined;
     refresh?: boolean | undefined;
+    localOnly?: boolean | undefined;
   } = {}): Promise<MousaDaily35Issue> {
     const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
     const timeZone = resolveValidTimeZone(options.timeZone);
     const nowMs = this.now();
     const recommendationDate = formatServiceDate(nowMs, timeZone);
+    const localOnly = options.localOnly === true;
+    const activePolicyVersion = this.targetPolicyVersion;
 
     // Audit #20: Never archive a persistent Daily 35 issue under an unresolved pending-identity key!
     if (accountDomain === 'netease:pending-identity') {
@@ -549,6 +621,14 @@ export class MousaDaily35Service {
     const targetClient = options.targetClient ?? 'desktop';
     const liveIndexVersion = this.audioIndex?.indexVersion;
     const forceRefresh = options.refresh === true;
+    const localOnlyCacheKey = `${accountDomain}::${recommendationDate}::localOnly`;
+    if (localOnly && !forceRefresh) {
+      const cachedLocalOnly = this.localOnlyIssuesCache.get(localOnlyCacheKey);
+      if (cachedLocalOnly && nowMs - cachedLocalOnly.fetchedAt < 30 * 60_000) {
+        return this.enrichIssueArtwork(this.adaptIssueForTargetClient(cachedLocalOnly.issue, targetClient));
+      }
+    }
+
     const existing = this.store.getIssueByDate(accountDomain, recommendationDate);
     const isDegenerateColdStart = Boolean(
       existing
@@ -564,17 +644,19 @@ export class MousaDaily35Service {
     const shouldUpgradeUnindexed = Boolean(
       existing && (
         (!existing.indexVersion && liveIndexVersion)
-        || existing.policyVersion !== DEFAULT_DAILY35_POLICY.policyVersion
+        || existing.policyVersion !== activePolicyVersion
         || isDegenerateColdStart
       ),
     );
-    if (existing && !shouldUpgradeUnindexed && !forceRefresh) {
+    if (!localOnly && existing && !shouldUpgradeUnindexed && !forceRefresh) {
       return this.enrichIssueArtwork(this.adaptIssueForTargetClient(existing, targetClient));
     }
 
-    const flightKey = forceRefresh
-      ? `${accountDomain}::${recommendationDate}::refresh:${existing?.revision ?? 0}`
-      : `${accountDomain}::${recommendationDate}`;
+    const flightKey = localOnly
+      ? `${accountDomain}::${recommendationDate}::localOnly:${forceRefresh ? nowMs : 'std'}`
+      : forceRefresh
+        ? `${accountDomain}::${recommendationDate}::refresh:${existing?.revision ?? 0}`
+        : `${accountDomain}::${recommendationDate}`;
     const pending = this.inFlightIssues.get(flightKey);
     if (pending) {
       return this.enrichIssueArtwork(this.adaptIssueForTargetClient(await pending, targetClient));
@@ -594,7 +676,7 @@ export class MousaDaily35Service {
           seedCount: 0,
           targetCount: MOUSA_DAILY35_TARGET_COUNT,
           generatedAt: nowMs,
-          policyVersion: DEFAULT_DAILY35_POLICY.policyVersion,
+          policyVersion: activePolicyVersion,
           tierCounts: { core: 0, adjacent: 0, explore: 0 },
           items: [],
         };
@@ -632,6 +714,19 @@ export class MousaDaily35Service {
         );
         const refreshRevision = forceRefresh ? (existing ? existing.revision + 1 : 1) : undefined;
 
+        const cloudTaste = this.enableCloudTaste && this.netease?.configured
+          ? await collectDaily35CloudTasteSignals({
+              store: this.store,
+              netease: this.netease,
+              accountDomain,
+              recommendationDate,
+              seeds,
+              nowMs,
+              ...(this.neteaseRecallBudgetMs !== undefined ? { totalBudgetMs: this.neteaseRecallBudgetMs } : {}),
+              ...(this.neteasePerCallTimeoutMs !== undefined ? { perCallTimeoutMs: this.neteasePerCallTimeoutMs } : {}),
+            }).catch(() => undefined)
+          : undefined;
+
         const plan = await generateDaily35Plan({
           store: this.store,
           accountDomain,
@@ -649,6 +744,9 @@ export class MousaDaily35Service {
           // 首次打开的设备不决定全家的选曲。先排本成员的同一期，再按设备能力替补。
           targetClient: this.allowDesktopCueSegments ? 'desktop' : targetClient,
           allowDesktopCueSegments: this.allowDesktopCueSegments,
+          ...(cloudTaste ? { cloudTaste } : {}),
+          ...(localOnly ? { localOnly: true } : {}),
+          policy: { policyVersion: activePolicyVersion },
           localCatalog: this.localCatalog,
           audioIndex: this.audioIndex,
           semanticInsights: this.getSemanticInsights?.() ?? null,
@@ -673,7 +771,7 @@ export class MousaDaily35Service {
               items: [],
             };
           }
-          const previous = this.store.getLatestIssue(accountDomain);
+          const previous = !localOnly ? this.store.getLatestIssue(accountDomain) : null;
           if (previous) {
             return { ...previous, status: 'stale_fallback' };
           }
@@ -692,6 +790,60 @@ export class MousaDaily35Service {
             tierCounts: { core: 0, adjacent: 0, explore: 0 },
             items: [],
           };
+        }
+
+        if (localOnly) {
+          const items: MousaDaily35Item[] = [];
+          for (const slot of plan.items) {
+            const rec = this.store.getRecordingSummary(slot.recordingId);
+            if (!rec) continue;
+            const heartState = this.store.getAggregatedHeartState(accountDomain, slot.recordingId);
+            items.push({
+              slotIndex: slot.slotIndex,
+              recording: rec,
+              slotTier: slot.slotTier,
+              ...(slot.seedRecordingId ? { seedRecordingId: slot.seedRecordingId } : {}),
+              ...(slot.seedTitle ? { seedTitle: slot.seedTitle } : {}),
+              recallChannels: slot.recallChannels,
+              reasonText: slot.reasonText,
+              aggregatedLiked: heartState.aggregatedLiked,
+              activeHeartSources: heartState.activeSources,
+              replacedCount: 0,
+              ...(slot.evidenceTags.length > 0 ? { evidenceTags: slot.evidenceTags } : {}),
+              familiarity: slot.familiarity,
+              radarKind: slot.radar.radarKind,
+              analysisState: slot.analysisState,
+            });
+          }
+          const tierCounts = { core: 0, adjacent: 0, explore: 0 };
+          for (const it of items) {
+            if (it.slotTier === 'core') tierCounts.core += 1;
+            else if (it.slotTier === 'adjacent') tierCounts.adjacent += 1;
+            else tierCounts.explore += 1;
+          }
+          const ephemeral: MousaDaily35Issue = {
+            issueId: `d35-local:${recommendationDate}:${randomUUID().slice(0, 8)}`,
+            accountDomain,
+            recommendationDate,
+            timeZone,
+            revision: existing?.revision ?? 1,
+            status: 'ready',
+            seedCount: seeds.length,
+            targetCount: MOUSA_DAILY35_TARGET_COUNT,
+            generatedAt: nowMs,
+            ...(plan.indexVersion ? { indexVersion: plan.indexVersion } : {}),
+            policyVersion: plan.policyVersion,
+            ...(plan.degradationReasons.length > 0 ? { degradationReasons: plan.degradationReasons } : {}),
+            familiarityCounts: {
+              unheard: items.filter(i => i.familiarity === 'unheard_in_mousa').length,
+              heardUnhearted: items.filter(i => i.familiarity === 'heard_unhearted' || i.familiarity === 'long_unheard').length,
+              hearted: items.filter(i => i.familiarity === 'hearted').length,
+            },
+            tierCounts,
+            items,
+          };
+          this.localOnlyIssuesCache.set(localOnlyCacheKey, { fetchedAt: nowMs, issue: ephemeral });
+          return ephemeral;
         }
 
         const saved = this.store.saveIssue({
@@ -715,7 +867,7 @@ export class MousaDaily35Service {
         this.profileSummaryCache.delete(accountDomain);
         return saved;
       } catch {
-        const previous = this.store.getLatestIssue(accountDomain);
+        const previous = !localOnly ? this.store.getLatestIssue(accountDomain) : null;
         if (previous) {
           return { ...previous, status: 'stale_fallback' };
         }
@@ -806,7 +958,12 @@ export class MousaDaily35Service {
       for (const slot of result.replacedSlots) replacedSlots.add(slot);
     }
 
-    if (accepted > 0) this.profileSummaryCache.delete(accountDomain);
+    if (accepted > 0) {
+      this.profileSummaryCache.delete(accountDomain);
+      for (const k of this.localOnlyIssuesCache.keys()) {
+        if (k.startsWith(`${accountDomain}::`)) this.localOnlyIssuesCache.delete(k);
+      }
+    }
     // Audit D07: Always adapt feedback issue replies to the requesting targetClient!
     // If targetClient was not provided, omit `issue` so the client re-fetches its own target view cleanly.
     const adaptedIssue =
@@ -877,7 +1034,7 @@ export class MousaDaily35Service {
     const base = this.store.getProfileSummary(accountDomain, liveIndexVersion, topGenres, stats, nowMs);
     const summary: MousaTasteProfileSummary = {
       ...base,
-      policyVersion: DEFAULT_DAILY35_POLICY.policyVersion,
+      policyVersion: this.targetPolicyVersion,
       ...(taste.clusters.length > 0
         ? {
             interestClusters: taste.clusters.map(c => ({
@@ -1134,5 +1291,81 @@ export class MousaDaily35Service {
       : 20;
     const albums = this.localCatalog?.listRecentlyAddedAlbums?.(limit) ?? [];
     return { albums };
+  }
+
+  async heartbeatStart(options: {
+    accountDomain?: string | undefined;
+    seedRecordingId?: string | undefined;
+    seedLocalTrackId?: string | undefined;
+    seedNeteaseTrackId?: string | undefined;
+    mode?: MousaHeartbeatMode | undefined;
+    localOnly?: boolean | undefined;
+    batchSize?: number | undefined;
+    targetClient?: 'desktop' | 'mobile' | 'roon' | undefined;
+  } = {}): Promise<MousaHeartbeatSessionBatch> {
+    const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
+    if (accountDomain === 'netease:pending-identity') {
+      throw new BridgeError('ACCOUNT_PROFILE_UNAVAILABLE', '账号身份仍在确认中，请稍后再开启心动模式。', { httpStatus: 503 });
+    }
+    return this.heartbeatEngine.startSession({
+      accountDomain,
+      seedRecordingId: options.seedRecordingId,
+      seedLocalTrackId: options.seedLocalTrackId,
+      seedNeteaseTrackId: options.seedNeteaseTrackId,
+      mode: options.mode,
+      localOnly: options.localOnly,
+      batchSize: options.batchSize,
+      targetClient: options.targetClient,
+    });
+  }
+
+  async heartbeatNext(options: {
+    accountDomain?: string | undefined;
+    sessionId: string;
+    count?: number | undefined;
+    mode?: MousaHeartbeatMode | undefined;
+    localOnly?: boolean | undefined;
+    targetClient?: 'desktop' | 'mobile' | 'roon' | undefined;
+  }): Promise<MousaHeartbeatNextResult> {
+    const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
+    if (accountDomain === 'netease:pending-identity') {
+      throw new BridgeError('ACCOUNT_PROFILE_UNAVAILABLE', '账号身份仍在确认中，请稍后重试。', { httpStatus: 503 });
+    }
+    return this.heartbeatEngine.nextBatch({
+      accountDomain,
+      sessionId: options.sessionId,
+      count: options.count,
+      mode: options.mode,
+      localOnly: options.localOnly,
+      targetClient: options.targetClient,
+    });
+  }
+
+  async heartbeatFeedback(options: {
+    accountDomain?: string | undefined;
+    sessionId: string;
+    recordingId: string;
+    signal: MousaHeartbeatFeedbackSignal;
+    listenedMs?: number | undefined;
+    replacementCount?: number | undefined;
+    targetClient?: 'desktop' | 'mobile' | 'roon' | undefined;
+  }): Promise<MousaHeartbeatFeedbackResult> {
+    const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
+    if (accountDomain === 'netease:pending-identity') {
+      throw new BridgeError('ACCOUNT_PROFILE_UNAVAILABLE', '账号身份仍在确认中，请稍后重试。', { httpStatus: 503 });
+    }
+    const result = await this.heartbeatEngine.applyFeedback({
+      accountDomain,
+      sessionId: options.sessionId,
+      recordingId: options.recordingId,
+      signal: options.signal,
+      listenedMs: options.listenedMs,
+      replacementCount: options.replacementCount,
+      targetClient: options.targetClient,
+    });
+    if (result.driftApplied) {
+      this.profileSummaryCache.delete(accountDomain);
+    }
+    return result;
   }
 }

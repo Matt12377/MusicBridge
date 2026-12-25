@@ -83,7 +83,7 @@ export function createCueNativeActor(bundle: CueNativeBundle) {
     const parts: Buffer[][] = [[], []]; let size = 0, failure: string | null = null;
     const kill = (): void => { if (child.pid) try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') failure ??= 'CUE进程组关闭失败'; } };
     const cancel = (): void => { failure ??= 'CUE处理已取消'; kill(); };
-    const timer = setTimeout(() => { failure ??= 'CUE单进程30秒期限已到'; kill(); }, 30_000);
+    const timer = setTimeout(() => { failure ??= 'CUE单进程180秒期限已到'; kill(); }, 180_000);
     signal.addEventListener('abort', cancel, { once: true });
     if (signal.aborted) cancel();
     for (const [i, stream] of [child.stdout, child.stderr].entries()) stream?.on('data', (bytes: Buffer) => {
@@ -123,10 +123,12 @@ export function createCueNativeActor(bundle: CueNativeBundle) {
       const [base, mux] = formats[input.format], profile = input.profile ?? 's24';
       if (!['s16', 's24', 's32', 'f32'].includes(profile) || input.format === 'opus' && input.sampleRate !== 48000) return fail('CUE精度或采样率不受支持。');
       const codec = base || 'pcm_' + profile + (input.format === 'pcm-aiff' ? 'be' : 'le');
-      const precision = input.format === 'flac' ? ['-sample_fmt', 's32', '-bits_per_raw_sample', '24']
-        : input.format === 'alac' || input.format === 'wavpack' ? ['-sample_fmt', 's32p', '-bits_per_raw_sample', '24']
-        : input.format === 'mp3' ? ['-q:a', '2', '-write_xing', '1'] : input.format === 'vorbis' ? ['-q:a', '6']
-        : input.format === 'opus' ? ['-b:a', '128k', '-application', 'audio'] : [];
+      const precision = input.format === 'flac'
+        ? (profile === 's16' ? ['-sample_fmt', 's16'] : ['-sample_fmt', 's32', '-bits_per_raw_sample', '24'])
+        : input.format === 'alac' || input.format === 'wavpack'
+          ? (profile === 's16' ? ['-sample_fmt', 's16p'] : ['-sample_fmt', 's32p', '-bits_per_raw_sample', '24'])
+          : input.format === 'mp3' ? ['-q:a', '2', '-write_xing', '1'] : input.format === 'vorbis' ? ['-q:a', '6']
+            : input.format === 'opus' ? ['-b:a', '128k', '-application', 'audio'] : [];
       const args = ['-hide_banner', '-nostdin', '-v', 'error', '-n', '-xerror', '-err_detect', 'explode', '-threads', '1', '-filter_threads', '1',
         '-protocol_whitelist', 'fd', '-f', input.demuxer, '-fd', '3', '-i', 'fd:', '-map', '0:a:0', '-map_metadata', '-1', '-map_chapters', '-1',
         '-af', 'atrim=start_sample=' + input.startFrame + ':end_sample=' + (input.startFrame + input.frameCount) + ',asetpts=PTS-STARTPTS',

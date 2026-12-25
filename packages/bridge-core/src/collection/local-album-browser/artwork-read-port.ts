@@ -10,6 +10,7 @@ import type { CollectionRepository } from '../repository.js'
 import type { DatasetProjectionPort } from '../dataset-owner-protocol.js'
 import type { RootCapability } from '../../recording/source-files.js'
 import { readonlySourceCandidateMetadata, sourceRootAvailability, withCheckedReadonlyMetadataSource, MetadataLeaseReleaseError, SourceFileError } from '../../recording/source-files.js'
+import { sourceRemountProofMatchesRoot } from '../../recording/source-remount-proof.js'
 import { readRustEmbeddedArtwork } from '../../library/rust-embedded-artwork-reader.js'
 import { RustMediaWorkerError } from '../../library/rust-media-worker.js'
 import { LocalArtworkImageError, normalizeLocalArtworkInWorker } from '../../library/artwork-image.js'
@@ -62,7 +63,7 @@ export function createLocalAlbumArtworkReader(options: {
   let invalidRevision = 0
   const retiredLibraries=new Set<string>()
   let retiredLibraryEpoch = 0
-  type AuthorityFact = { value: string | null; fingerprint: string }
+  type AuthorityFact = { value: string | null; equivalent: ReadonlySet<string>; fingerprint: string }
   type MembershipFrame = { db: DatabaseSync; point: LocalAlbumScanPoint | null; transaction: boolean; sourceAuthor: object | null; sourceRevision: string | null; authors: readonly unknown[] }
   type MembershipFact = { value: string; authority: string; rootId: string; sourceRootId: string; rootRevision: string; directory: string; encoded: number; estimated: number }
   type MembershipCache = { frame: MembershipFrame; organizations: string; entries: Map<string, MembershipFact>; encoded: number; estimated: number }
@@ -205,21 +206,44 @@ export function createLocalAlbumArtworkReader(options: {
   }
   function readAuthority(rootId: string, organizations?: ReadonlyMap<string, LocalAlbumLibraryOrganization>): AuthorityFact {
     check()
-    if (retiredLibraries.has(rootId) || !catalog.privateLibraryManagementRootAvailable(rootId)) return { value: null, fingerprint: hash([false]) }
+    if (retiredLibraries.has(rootId) || !catalog.privateLibraryManagementRootAvailable(rootId)) {
+      return { value: null, equivalent: new Set(), fingerprint: hash([false]) }
+    }
     const root = catalog.root(rootId), capability = options.repository.sources.root(root.sourceRootId)
     const organization = organizations ? organizations.get(rootId) : options.readLibraryOrganizations?.().find(item => item.rootId === rootId)
-    return { value: capability.authorized ? hash(['local-album-resource-authority-v1', root.id, root.sourceRootId, root.revision, capability.id, capability.path, capability.dev, capability.ino,
-      organization ? [organization.sourceRootId, organization.rootRevision, organization.role, organization.bindingRevision, organization.recordSha256] : null]) : null,
-      fingerprint: hash([true, root, capability]) }
+    const orgTuple = organization ? [organization.sourceRootId, organization.rootRevision, organization.role, organization.bindingRevision, organization.recordSha256] : null
+    if (!capability.authorized) return { value: null, equivalent: new Set(), fingerprint: hash([true, root, capability]) }
+    const makeAuthority = (dev: string): string => hash(['local-album-resource-authority-v1', root.id, root.sourceRootId, root.revision, capability.id, capability.path, dev, capability.ino, orgTuple])
+    const value = makeAuthority(capability.dev)
+    const equivalent = new Set<string>([value])
+    // 仅当当前根持有经严格核验的同源 SMB 重挂证明（同 sourceRootId/path/ino/mountSource），
+    // 允许只读命中原设备号下的既有持久封面缓存，避免 NAS 重挂后整库上万张已核验封面瞬间失效并触发全库重扫。
+    if (capability.readonlyRemountProof !== undefined && sourceRemountProofMatchesRoot(capability)) {
+      const proof = capability.readonlyRemountProof
+      const prevDevs = proof.version === 1 ? [proof.previousDev] : proof.previousDevs
+      for (const prevDev of prevDevs) equivalent.add(makeAuthority(prevDev))
+    }
+    return { value, equivalent, fingerprint: hash([true, root, capability]) }
   }
-  function authority(rootId: string): string | null {
+  function authorityFact(rootId: string): AuthorityFact | null {
     checkInventory()
     if (retiredLibraries.has(rootId)) return null
     const current = inventoryScope, saved = current?.authorities.get(rootId)
-    if (saved) return saved.value
+    if (saved) return saved
     const fact = readAuthority(rootId, current?.organizationMap)
     if (current && current.authorities.size < 100) current.authorities.set(rootId, fact)
-    return fact.value
+    return fact
+  }
+  function authority(rootId: string): string | null {
+    return authorityFact(rootId)?.value ?? null
+  }
+  function matchAuthorityBinding(request: dto.LocalAlbumArtworkRequest, binding: LocalAlbumArtworkResourceBinding | null, storedAuthority: string): LocalAlbumArtworkResourceBinding | null {
+    if (!binding) return null
+    if (storedAuthority === binding.authority) return binding
+    const fact = authorityFact(request.rootId)
+    return fact && fact.value === binding.authority && fact.equivalent.has(storedAuthority)
+      ? { ...binding, authority: storedAuthority }
+      : null
   }
   function membership(request: dto.LocalAlbumArtworkRequest): string | null {
     checkInventory()
@@ -335,7 +359,7 @@ export function createLocalAlbumArtworkReader(options: {
     // available和普通negative只查原轻量元组，不为此预检新增逐张catalog详情读取。
     const entry = localResource(request.rootId, request.albumKey, () => store.lookup(options.datasetId!, request.rootId, request.albumKey))
     if (entry?.state !== 'missing' || !entry.legacyDiscAudioRelative) return false
-    const binding = cachedBinding(request)
+    const binding = matchAuthorityBinding(request, cachedBinding(request), entry.binding.authority)
     return !!binding && legacyDiscNegativeNeedsProbe(request, binding, entry)
   }
   /** 只核本地授权与已持久绑定；临时离线不使已验证资源失效。 */
@@ -347,10 +371,13 @@ export function createLocalAlbumArtworkReader(options: {
     const binding = cachedBinding(request), store = options.repository.privateLocalAlbumArtworkResources
     if (!binding || !store) return null
     const mapped = localResource(binding.rootId, binding.albumKey, () => store.lookup(binding.datasetId, binding.rootId, binding.albumKey))
-    if (!mapped || !same(mapped.binding, binding) || legacyDiscNegativeNeedsProbe(request, binding, mapped)) return null
-    const saved = localResource(binding.rootId, binding.albumKey, () => store.get(binding))
+    const matched = mapped ? matchAuthorityBinding(request, binding, mapped.binding.authority) : null
+    if (!mapped || !matched || !same(mapped.binding, matched) || legacyDiscNegativeNeedsProbe(request, matched, mapped)) return null
+    const saved = localResource(binding.rootId, binding.albumKey, () => store.get(matched))
     if (!saved) return null
-    check(); if (authority(request.rootId) !== binding.authority) return null
+    check()
+    const afterFact = authorityFact(request.rootId)
+    if (!afterFact || afterFact.value !== binding.authority || !afterFact.equivalent.has(matched.authority)) return null
     return { image: saved.record?.image ?? null, status: 'ready', ...(saved.record?.grid ? { grid: saved.record.grid } : {}) }
   }
   function save(target: ReadContext, record: LocalAlbumDisplayCacheRecord | { image: null; evidence: LocalAlbumDisplayCacheEvidence }, seal: () => void): void {
@@ -701,20 +728,22 @@ export function createLocalAlbumArtworkReader(options: {
     checkInventory()
     if (!dto.isCollectionId(options.datasetId)) return null
     const store = options.repository.privateLocalAlbumArtworkResources
-    const currentAuthority = store ? authority(rootId) : null
-    if (!store || !currentAuthority) return null
+    const fact = store ? authorityFact(rootId) : null
+    const currentAuthority = fact?.value ?? null
+    if (!store || !fact || !currentAuthority) return null
     const currentScope = inventoryScope, key = JSON.stringify([options.datasetId, rootId, albumKey])
     if (currentScope?.cached.has(key)) return currentScope.cached.get(key)!
     const remember = (state: 'available' | 'missing' | null): 'available' | 'missing' | null => { if (currentScope && currentScope.cached.size < 100_000) currentScope.cached.set(key, state); return state }
     const entry = localResource(rootId, albumKey, () => store.lookup(options.datasetId!, rootId, albumKey))
-    if (!entry || entry.binding.authority !== currentAuthority) return remember(null)
+    if (!entry || !fact.equivalent.has(entry.binding.authority)) return remember(null)
+    const matchedAuthority = entry.binding.authority
     // SQL当前代表与资源原代表精确相同才省membership读取；旧代表仍可能合法，错配必须走原完整核验。
+    const req = { albumKey, rootId, editionId: entry.binding.editionId, representativeTrackId: entry.binding.representativeTrackId, revision: '0'.repeat(64) }
     const current = projected && projected.albumKey === albumKey && projected.rootId === rootId && projected.editionId === entry.binding.editionId
       && projected.representativeTrackId === entry.binding.representativeTrackId
-      ? { datasetId: options.datasetId!, rootId, albumKey, authority: currentAuthority, membership: projected.membership, editionId: projected.editionId, representativeTrackId: projected.representativeTrackId }
-      : resourceBinding({ albumKey, rootId, editionId: entry.binding.editionId, representativeTrackId: entry.binding.representativeTrackId, revision: '0'.repeat(64) })
-    return remember(current && same(current, entry.binding) && !legacyDiscNegativeNeedsProbe({ albumKey, rootId, editionId: entry.binding.editionId,
-      representativeTrackId: entry.binding.representativeTrackId, revision: '0'.repeat(64) }, current, entry) ? entry.state : null)
+      ? { datasetId: options.datasetId!, rootId, albumKey, authority: matchedAuthority, membership: projected.membership, editionId: projected.editionId, representativeTrackId: projected.representativeTrackId }
+      : matchAuthorityBinding(req, resourceBinding(req), matchedAuthority)
+    return remember(current && same(current, entry.binding) && !legacyDiscNegativeNeedsProbe(req, current, entry) ? entry.state : null)
   }
   return {
     withInventoryRead,
@@ -733,7 +762,9 @@ export function createLocalAlbumArtworkReader(options: {
       if (!binding || !store) return remember(null)
       const entry = localResource(binding.rootId, binding.albumKey, () => store.lookup(binding.datasetId, binding.rootId, binding.albumKey))
       checkInventory()
-      return remember(entry && same(entry.binding, binding) && !legacyDiscNegativeNeedsProbe(request, binding, entry) && same(cachedBinding(request), binding) ? entry.state : null)
+      const matched = entry ? matchAuthorityBinding(request, binding, entry.binding.authority) : null
+      return remember(entry && matched && same(entry.binding, matched) && !legacyDiscNegativeNeedsProbe(request, matched, entry)
+        && same(matchAuthorityBinding(request, cachedBinding(request), matched.authority), matched) ? entry.state : null)
     },
     cachedState: readCachedState,
     cachedStateProjected(projection: LocalAlbumArtworkMembershipProjection): 'available' | 'missing' | null | undefined {

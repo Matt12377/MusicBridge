@@ -15,6 +15,10 @@ export interface UpnpStreamDescriptor {
   formatHint: string;
   mimeType: string;
   durationMs?: number;
+  /** 为 true 时表示 durationMs 本身就是分段（如 CUE 尾轨）时长，而非整盘总时长。 */
+  durationIsSegment?: boolean;
+  /** CUE 分段原始起点毫秒，用于区分段内 seek 与整盘偏移。 */
+  segmentOriginMs?: number;
   localFilePath?: string;
   ffmpegPath?: string;
   startPositionMs?: number;
@@ -46,6 +50,54 @@ interface PendingLpcmEntry {
 function normalizeRemoteIp(addr: string | undefined): string {
   if (!addr) return '';
   return addr.startsWith('::ffff:') ? addr.slice(7) : addr;
+}
+
+/**
+ * 准确计算 UPnP DSP 流的有效时长：
+ * - 若有明确 `endPositionMs > startMs`，直接取区间差；
+ * - 若为 CUE 尾轨等无 `endPositionMs` 的分段流（`durationIsSegment === true`），`durationMs` 本身已是单轨时长，
+ *   绝不能再用 `durationMs - startPositionMs`（整盘偏移）导致差值为负并被钳位成 1 秒截断；
+ *   仅在段内 seek（`startMs > segmentOriginMs`）时减去段内已跳过部分。
+ */
+export function computeUpnpEffectiveDurationMs(
+  descriptor: Pick<UpnpStreamDescriptor, 'durationMs' | 'durationIsSegment' | 'segmentOriginMs' | 'startPositionMs' | 'endPositionMs'>,
+): number | null {
+  if (!descriptor.durationMs || descriptor.durationMs <= 0) return null;
+  const startMs = Math.max(0, descriptor.startPositionMs ?? 0);
+  if (descriptor.endPositionMs !== undefined && descriptor.endPositionMs > startMs) {
+    return Math.max(1_000, descriptor.endPositionMs - startMs);
+  }
+  if (descriptor.durationIsSegment) {
+    const originMs = Math.max(0, descriptor.segmentOriginMs ?? startMs);
+    const seekWithinSegmentMs = Math.max(0, startMs - originMs);
+    return Math.max(1_000, descriptor.durationMs - seekWithinSegmentMs);
+  }
+  if (startMs > 0 && descriptor.durationMs > startMs) {
+    return Math.max(1_000, descriptor.durationMs - startMs);
+  }
+  return Math.max(1_000, descriptor.durationMs);
+}
+
+function waitForResponseDrainOrClose(res: ServerResponse, signal: AbortSignal): Promise<boolean> {
+  if (res.destroyed || res.writableEnded || signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (canContinue: boolean): void => {
+      if (settled) return;
+      settled = true;
+      res.off('drain', onDrain);
+      res.off('close', onStop);
+      res.off('error', onStop);
+      signal.removeEventListener('abort', onStop);
+      resolve(canContinue);
+    };
+    const onDrain = (): void => finish(!res.destroyed && !res.writableEnded && !signal.aborted);
+    const onStop = (): void => finish(false);
+    res.once('drain', onDrain);
+    res.once('close', onStop);
+    res.once('error', onStop);
+    signal.addEventListener('abort', onStop, { once: true });
+  });
 }
 
 /**
@@ -196,14 +248,11 @@ export class UpnpMediaServer {
         const packed = flacHeader.readBigUInt64BE(18);
         const existingSamples = packed & 0xfffffffffn;
         if (existingSamples === 0n) {
-          const startMs = Math.max(0, entry.descriptor.startPositionMs ?? 0);
-          const endMs =
-            entry.descriptor.endPositionMs && entry.descriptor.endPositionMs > startMs
-              ? entry.descriptor.endPositionMs
-              : entry.descriptor.durationMs;
-          const effectiveMs = Math.max(1_000, endMs - startMs);
-          const estSamples = BigInt(Math.round((effectiveMs * sampleRateHz) / 1000)) & 0xfffffffffn;
-          flacHeader.writeBigUInt64BE((packed & ~0xfffffffffn) | estSamples, 18);
+          const effectiveMs = computeUpnpEffectiveDurationMs(entry.descriptor);
+          if (effectiveMs !== null) {
+            const estSamples = BigInt(Math.round((effectiveMs * sampleRateHz) / 1000)) & 0xfffffffffn;
+            flacHeader.writeBigUInt64BE((packed & ~0xfffffffffn) | estSamples, 18);
+          }
         }
       }
 
@@ -254,17 +303,14 @@ export class UpnpMediaServer {
           Number.isFinite(sampleRateHz) &&
           sampleRateHz > 0
         ) {
-          const startMs = Math.max(0, entry.descriptor.startPositionMs ?? 0);
-          const endMs =
-            entry.descriptor.endPositionMs && entry.descriptor.endPositionMs > startMs
-              ? entry.descriptor.endPositionMs
-              : entry.descriptor.durationMs;
-          const effectiveMs = Math.max(1_000, endMs - startMs);
-          const estFrames = Math.round((effectiveMs * sampleRateHz) / 1000);
-          const patchedDataBytes = Math.min(MAX_STREAMING_WAV_DATA_BYTES, Math.max(6, estFrames * 6));
-          wavHeader.writeUInt32LE(patchedDataBytes + 36, 4);
-          wavHeader.writeUInt32LE(patchedDataBytes, 40);
-          dataBytes = patchedDataBytes;
+          const effectiveMs = computeUpnpEffectiveDurationMs(entry.descriptor);
+          if (effectiveMs !== null) {
+            const estFrames = Math.round((effectiveMs * sampleRateHz) / 1000);
+            const patchedDataBytes = Math.min(MAX_STREAMING_WAV_DATA_BYTES, Math.max(6, estFrames * 6));
+            wavHeader.writeUInt32LE(patchedDataBytes + 36, 4);
+            wavHeader.writeUInt32LE(patchedDataBytes, 40);
+            dataBytes = patchedDataBytes;
+          }
         }
         fullWavBytes = WAV_HEADER_BYTES + dataBytes;
       }
@@ -657,18 +703,28 @@ export class UpnpMediaServer {
         return;
       }
       const reader = upstream.body.getReader();
+      let completedNormally = false;
       try {
         while (true) {
+          if (res.destroyed || res.writableEnded || controller.signal.aborted) break;
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            completedNormally = true;
+            break;
+          }
+          if (res.destroyed || res.writableEnded || controller.signal.aborted) break;
           if (!res.write(value)) {
-            await new Promise<void>((r) => res.once('drain', r));
+            const canContinue = await waitForResponseDrainOrClose(res, controller.signal);
+            if (!canContinue) break;
           }
         }
       } finally {
+        if (!completedNormally) {
+          await reader.cancel().catch(() => undefined);
+        }
         reader.releaseLock();
       }
-      res.end();
+      if (!res.destroyed && !res.writableEnded) res.end();
     } catch (error) {
       if (!controller.signal.aborted) {
         this.logger.warn('upnp_passthrough_proxy_failed', {

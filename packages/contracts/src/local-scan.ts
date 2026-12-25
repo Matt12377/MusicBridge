@@ -174,7 +174,7 @@ function scanFacts(v: unknown): boolean {
     || !Number.isSafeInteger(v.technical.channels) || (v.technical.channels as number) > 6
     || !nonnegative(v.technical.durationSeconds) || v.technical.durationSeconds === 0)) return false;
   for (const cover of v.coverEvidence) if (!record(cover) || !closed(cover,['mime','bytes','sha256','evidence'])
-    || !(cover.mime === 'image/png' || cover.mime === 'image/jpeg') || typeof cover.bytes !== 'number' || !Number.isSafeInteger(cover.bytes)
+    || !(cover.mime === 'image/png' || cover.mime === 'image/jpeg' || cover.mime === 'image/webp') || typeof cover.bytes !== 'number' || !Number.isSafeInteger(cover.bytes)
     || cover.bytes < 1 || cover.bytes > 16*1024*1024 || typeof cover.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(cover.sha256)
     || cover.evidence !== 'encoded-bytes-magic-and-digest') return false;
   const e=v.readEvidence;

@@ -51,7 +51,9 @@ export interface PersonalTasteModel {
   recentPositiveIds: Set<string>;
 }
 
-const MAX_INTEREST_CLUSTERS = 8;
+const MAX_INTEREST_CLUSTERS = 10;
+const RECENT_SAMPLE_CAP = 160;
+const HISTORICAL_STRATIFIED_CAP = 320;
 const RECENT_WINDOW_MS = 14 * 24 * 3600_000;
 const SESSION_GAP_MS = 30 * 60_000;
 const CO_LISTEN_WINDOW_SIZE = 5;
@@ -136,7 +138,35 @@ export function buildPersonalInterestClusters(input: {
   }
 
   const clusters: MutableCluster[] = [];
-  const samplePool = ordered.slice(0, 160);
+  // 解除仅取最新 160 首的截断：保留最新 160 首近期活跃红心 + 从更早的全部历史红心中按艺人/时间分层均匀抽样最多 320 首（总计 480 首）
+  const samplePool: StoredHeartSeed[] = ordered.slice(0, RECENT_SAMPLE_CAP);
+  if (ordered.length > RECENT_SAMPLE_CAP) {
+    const older = ordered.slice(RECENT_SAMPLE_CAP);
+    const byArtist = new Map<string, StoredHeartSeed[]>();
+    for (const s of older) {
+      const ak = primaryArtistKey(s.recording.artists);
+      const list = byArtist.get(ak) ?? [];
+      list.push(s);
+      byArtist.set(ak, list);
+    }
+    const artistLists = [...byArtist.values()].sort((a, b) => b.length - a.length);
+    let round = 0;
+    let added = 0;
+    while (added < HISTORICAL_STRATIFIED_CAP) {
+      let progressed = false;
+      for (const list of artistLists) {
+        const pick = list[round];
+        if (pick) {
+          samplePool.push(pick);
+          added += 1;
+          progressed = true;
+          if (added >= HISTORICAL_STRATIFIED_CAP) break;
+        }
+      }
+      if (!progressed) break;
+      round += 1;
+    }
+  }
 
   for (const seed of samplePool) {
     const profile = input.lookupProfile?.(seed) ?? null;

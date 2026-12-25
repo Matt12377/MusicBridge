@@ -262,6 +262,14 @@ export class RecommendationsStore {
         PRIMARY KEY (account_domain, recording_id)
       ) STRICT;
 
+      CREATE TABLE IF NOT EXISTS cloud_taste_cache (
+        cache_key TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        fetched_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_cloud_taste_cache_expires ON cloud_taste_cache(expires_at);
+
       CREATE TABLE IF NOT EXISTS audio_feature_metadata (
         recording_id TEXT PRIMARY KEY,
         index_version TEXT NOT NULL,
@@ -2497,5 +2505,45 @@ export class RecommendationsStore {
       ...(indexStats ? { indexedTrackCount: indexStats.trackCount, indexedCueTrackCount: indexStats.cueTrackCount } : {}),
       ...(indexVersion ? { indexVersion } : {}),
     };
+  }
+
+  getCloudTasteCache<T>(cacheKey: string, nowMs = Date.now()): T | undefined {
+    try {
+      const row = this.db
+        .prepare('SELECT payload_json, expires_at FROM cloud_taste_cache WHERE cache_key = ?')
+        .get(cacheKey) as { payload_json?: string; expires_at?: number } | undefined;
+      if (!row || typeof row.payload_json !== 'string' || typeof row.expires_at !== 'number') return undefined;
+      if (row.expires_at <= nowMs) return undefined;
+      return JSON.parse(row.payload_json) as T;
+    } catch {
+      return undefined;
+    }
+  }
+
+  setCloudTasteCache(cacheKey: string, payload: unknown, ttlMs: number, nowMs = Date.now()): void {
+    try {
+      const json = JSON.stringify(payload);
+      if (json.length > 2 * 1024 * 1024) return;
+      this.db
+        .prepare(`
+          INSERT INTO cloud_taste_cache (cache_key, payload_json, fetched_at, expires_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(cache_key) DO UPDATE SET
+            payload_json = excluded.payload_json,
+            fetched_at = excluded.fetched_at,
+            expires_at = excluded.expires_at
+        `)
+        .run(cacheKey, json, nowMs, nowMs + Math.max(60_000, ttlMs));
+    } catch {
+      // non-fatal cache write
+    }
+  }
+
+  pruneExpiredCloudTasteCache(nowMs = Date.now()): void {
+    try {
+      this.db.prepare('DELETE FROM cloud_taste_cache WHERE expires_at <= ?').run(nowMs);
+    } catch {
+      // ignore
+    }
   }
 }

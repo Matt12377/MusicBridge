@@ -29,6 +29,8 @@ export const MOUSA_DAILY35_RECALL_CHANNELS = [
   'personal-co-listen',
   'personal-attribute',
   'bridge-exploration',
+  'netease-daily',
+  'netease-heartbeat',
   'netease-simi-song',
   'netease-simi-artist',
   'netease-simi-playlist',
@@ -56,6 +58,7 @@ export type MousaFeedbackEventType = (typeof MOUSA_FEEDBACK_EVENT_TYPES)[number]
 
 export const MOUSA_PLAYBACK_ORIGINS = [
   'daily35',
+  'heartbeat',
   'heart-playlist',
   'library',
   'search',
@@ -64,6 +67,11 @@ export const MOUSA_PLAYBACK_ORIGINS = [
   'other',
 ] as const;
 export type MousaPlaybackOrigin = (typeof MOUSA_PLAYBACK_ORIGINS)[number];
+
+export const MOUSA_HEARTBEAT_MODES = ['familiar', 'balanced', 'discovery'] as const;
+export type MousaHeartbeatMode = (typeof MOUSA_HEARTBEAT_MODES)[number];
+export type MousaHeartbeatTrackKind = 'anchor' | 'heart' | 'discovery';
+export type MousaHeartbeatFeedbackSignal = 'effective_listen' | 'replay' | 'heart' | 'manual_skip' | 'dislike';
 
 export const MOUSA_INTERRUPT_REASONS = [
   'call',
@@ -451,6 +459,43 @@ export interface MousaRecentLocalAlbumsResult {
   albums: readonly MousaRecentLocalAlbum[];
 }
 
+export interface MousaHeartbeatTrackItem {
+  recording: MousaRecordingSummary;
+  kind: MousaHeartbeatTrackKind;
+  reasonText: string;
+  evidenceTags: readonly string[];
+  sourceMode: 'local_lossless' | 'netease_fallback';
+  aggregatedLiked: boolean;
+  activeHeartSources: readonly MousaHeartSourceKind[];
+  similarity?: number;
+}
+
+export interface MousaHeartbeatSessionBatch {
+  sessionId: string;
+  accountDomain: string;
+  mode: MousaHeartbeatMode;
+  localOnly: boolean;
+  anchor: MousaHeartbeatTrackItem;
+  items: readonly MousaHeartbeatTrackItem[];
+  localMatchRate: number;
+  cloudSignalsUsed: boolean;
+  generatedAt: number;
+}
+
+export interface MousaHeartbeatNextResult {
+  sessionId: string;
+  mode: MousaHeartbeatMode;
+  localOnly: boolean;
+  items: readonly MousaHeartbeatTrackItem[];
+  localMatchRate: number;
+}
+
+export interface MousaHeartbeatFeedbackResult {
+  sessionId: string;
+  driftApplied: boolean;
+  replacementItems?: readonly MousaHeartbeatTrackItem[];
+}
+
 export const MOUSA_DAILY35_COMMANDS = [
   'mousaDaily35.heartsList',
   'mousaDaily35.heartsToggle',
@@ -462,6 +507,9 @@ export const MOUSA_DAILY35_COMMANDS = [
   'mousaDaily35.getLocalChannelPreviews',
   'mousaDaily35.getLocalArtworkBatch',
   'mousaDaily35.getRecentLocalAlbums',
+  'mousaDaily35.heartbeatStart',
+  'mousaDaily35.heartbeatNext',
+  'mousaDaily35.heartbeatFeedback',
 ] as const;
 export type MousaDaily35Command = (typeof MOUSA_DAILY35_COMMANDS)[number];
 
@@ -478,6 +526,7 @@ export interface MousaDaily35CommandPayloads {
     timeZone?: string;
     targetClient?: 'desktop' | 'mobile' | 'roon';
     refresh?: boolean;
+    localOnly?: boolean;
   };
   'mousaDaily35.submitFeedback': {
     events: readonly MousaFeedbackEventInput[];
@@ -501,6 +550,30 @@ export interface MousaDaily35CommandPayloads {
   'mousaDaily35.getRecentLocalAlbums': {
     limit?: number;
   };
+  'mousaDaily35.heartbeatStart': {
+    seedRecordingId?: string;
+    seedLocalTrackId?: string;
+    seedNeteaseTrackId?: string;
+    mode?: MousaHeartbeatMode;
+    localOnly?: boolean;
+    batchSize?: number;
+    targetClient?: 'desktop' | 'mobile' | 'roon';
+  };
+  'mousaDaily35.heartbeatNext': {
+    sessionId: string;
+    count?: number;
+    mode?: MousaHeartbeatMode;
+    localOnly?: boolean;
+    targetClient?: 'desktop' | 'mobile' | 'roon';
+  };
+  'mousaDaily35.heartbeatFeedback': {
+    sessionId: string;
+    recordingId: string;
+    signal: MousaHeartbeatFeedbackSignal;
+    listenedMs?: number;
+    replacementCount?: number;
+    targetClient?: 'desktop' | 'mobile' | 'roon';
+  };
 }
 
 export interface MousaDaily35CommandResults {
@@ -514,6 +587,13 @@ export interface MousaDaily35CommandResults {
   'mousaDaily35.getLocalChannelPreviews': MousaLocalChannelPreviewsResult;
   'mousaDaily35.getLocalArtworkBatch': MousaLocalArtworkBatchResult;
   'mousaDaily35.getRecentLocalAlbums': MousaRecentLocalAlbumsResult;
+  'mousaDaily35.heartbeatStart': MousaHeartbeatSessionBatch;
+  'mousaDaily35.heartbeatNext': MousaHeartbeatNextResult;
+  'mousaDaily35.heartbeatFeedback': MousaHeartbeatFeedbackResult;
+}
+
+export function isMousaHeartbeatMode(value: unknown): value is MousaHeartbeatMode {
+  return typeof value === 'string' && (MOUSA_HEARTBEAT_MODES as readonly string[]).includes(value);
 }
 
 export function isMousaLocalChannelId(value: unknown): value is MousaLocalChannelId {
@@ -714,7 +794,8 @@ export function isMousaDaily35CommandPayload(command: MousaDaily35Command, paylo
     case 'mousaDaily35.getIssue':
       return isOptionalString(payload.timeZone, 128)
         && (payload.targetClient === undefined || payload.targetClient === 'desktop' || payload.targetClient === 'mobile' || payload.targetClient === 'roon')
-        && (payload.refresh === undefined || typeof payload.refresh === 'boolean');
+        && (payload.refresh === undefined || typeof payload.refresh === 'boolean')
+        && (payload.localOnly === undefined || typeof payload.localOnly === 'boolean');
     case 'mousaDaily35.submitFeedback':
       return Array.isArray(payload.events) && payload.events.length <= 100 && payload.events.every(isMousaFeedbackEventInput)
         && isOptionalString(payload.timeZone, 128)
@@ -733,7 +814,41 @@ export function isMousaDaily35CommandPayload(command: MousaDaily35Command, paylo
         && (payload.trackIds === undefined || (Array.isArray(payload.trackIds) && payload.trackIds.length <= 48 && payload.trackIds.every(id => isNonEmptyString(id, 256))));
     case 'mousaDaily35.getRecentLocalAlbums':
       return payload.limit === undefined || (typeof payload.limit === 'number' && Number.isSafeInteger(payload.limit) && payload.limit >= 1 && payload.limit <= 60);
+    case 'mousaDaily35.heartbeatStart':
+      return isOptionalString(payload.seedRecordingId, 160)
+        && isOptionalString(payload.seedLocalTrackId, 256)
+        && isOptionalString(payload.seedNeteaseTrackId, 128)
+        && (payload.mode === undefined || isMousaHeartbeatMode(payload.mode))
+        && (payload.localOnly === undefined || typeof payload.localOnly === 'boolean')
+        && (payload.batchSize === undefined || (typeof payload.batchSize === 'number' && Number.isSafeInteger(payload.batchSize) && payload.batchSize >= 4 && payload.batchSize <= 30))
+        && (payload.targetClient === undefined || payload.targetClient === 'desktop' || payload.targetClient === 'mobile' || payload.targetClient === 'roon');
+    case 'mousaDaily35.heartbeatNext':
+      return isNonEmptyString(payload.sessionId, 128)
+        && (payload.count === undefined || (typeof payload.count === 'number' && Number.isSafeInteger(payload.count) && payload.count >= 1 && payload.count <= 20))
+        && (payload.mode === undefined || isMousaHeartbeatMode(payload.mode))
+        && (payload.localOnly === undefined || typeof payload.localOnly === 'boolean')
+        && (payload.targetClient === undefined || payload.targetClient === 'desktop' || payload.targetClient === 'mobile' || payload.targetClient === 'roon');
+    case 'mousaDaily35.heartbeatFeedback':
+      return isNonEmptyString(payload.sessionId, 128)
+        && isNonEmptyString(payload.recordingId, 160)
+        && typeof payload.signal === 'string'
+        && ['effective_listen', 'replay', 'heart', 'manual_skip', 'dislike'].includes(payload.signal)
+        && isOptionalNonNegInt(payload.listenedMs)
+        && (payload.replacementCount === undefined || (typeof payload.replacementCount === 'number' && Number.isSafeInteger(payload.replacementCount) && payload.replacementCount >= 1 && payload.replacementCount <= 12))
+        && (payload.targetClient === undefined || payload.targetClient === 'desktop' || payload.targetClient === 'mobile' || payload.targetClient === 'roon');
   }
+}
+
+function isHeartbeatTrackItem(value: unknown): boolean {
+  return isPlainRecord(value)
+    && isRecordingSummary(value.recording)
+    && (value.kind === 'anchor' || value.kind === 'heart' || value.kind === 'discovery')
+    && typeof value.reasonText === 'string' && value.reasonText.length <= 512
+    && Array.isArray(value.evidenceTags) && value.evidenceTags.length <= 8 && value.evidenceTags.every(t => typeof t === 'string' && t.length <= 64)
+    && (value.sourceMode === 'local_lossless' || value.sourceMode === 'netease_fallback')
+    && typeof value.aggregatedLiked === 'boolean'
+    && Array.isArray(value.activeHeartSources) && value.activeHeartSources.every(isMousaHeartSourceKind)
+    && (value.similarity === undefined || (typeof value.similarity === 'number' && Number.isFinite(value.similarity)));
 }
 
 export function isMousaDaily35CommandResult(command: MousaDaily35Command, value: unknown): boolean {
@@ -830,5 +945,25 @@ export function isMousaDaily35CommandResult(command: MousaDaily35Command, value:
           && isNonEmptyString(album.representativeTrackId, 256)
           && (album.artworkContentHash === undefined || isHex64(album.artworkContentHash)),
         );
+    case 'mousaDaily35.heartbeatStart':
+      return isNonEmptyString(value.sessionId, 128)
+        && isNonEmptyString(value.accountDomain, 160)
+        && isMousaHeartbeatMode(value.mode)
+        && typeof value.localOnly === 'boolean'
+        && isHeartbeatTrackItem(value.anchor)
+        && Array.isArray(value.items) && value.items.length <= 32 && value.items.every(isHeartbeatTrackItem)
+        && typeof value.localMatchRate === 'number' && Number.isFinite(value.localMatchRate)
+        && typeof value.cloudSignalsUsed === 'boolean'
+        && typeof value.generatedAt === 'number' && Number.isSafeInteger(value.generatedAt) && value.generatedAt >= 0;
+    case 'mousaDaily35.heartbeatNext':
+      return isNonEmptyString(value.sessionId, 128)
+        && isMousaHeartbeatMode(value.mode)
+        && typeof value.localOnly === 'boolean'
+        && Array.isArray(value.items) && value.items.length <= 24 && value.items.every(isHeartbeatTrackItem)
+        && typeof value.localMatchRate === 'number' && Number.isFinite(value.localMatchRate);
+    case 'mousaDaily35.heartbeatFeedback':
+      return isNonEmptyString(value.sessionId, 128)
+        && typeof value.driftApplied === 'boolean'
+        && (value.replacementItems === undefined || (Array.isArray(value.replacementItems) && value.replacementItems.length <= 16 && value.replacementItems.every(isHeartbeatTrackItem)));
   }
 }

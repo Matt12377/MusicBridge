@@ -362,6 +362,8 @@ export interface BridgeRuntimeOptions {
   recommendationsDbPath?: string;
   governanceDbPath?: string;
   collectionDbPath?: string;
+  /** 宿主固定签入的 cue-ffmpeg 信任锚（null 表示显式不可用并 fail-closed）。 */
+  cueNative?: { root: string; manifestSha256: string } | null;
 }
 
 function publicRoonStatus(
@@ -642,6 +644,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     mousaDaily35 = new MousaDaily35Service({
       store: recommendationsStore,
       getAccountDomain: resolveDaily35AccountDomain,
+      netease,
+      enableCloudTaste: true,
       localCatalog: localCatalogReader,
       audioIndex: acousticIndex,
       getSemanticInsights: () => musicAnalysis?.getSemanticInsightLookup(),
@@ -669,6 +673,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         },
         ...(exportAudioSyncData ? { exportAudioSyncData } : {}),
         ...(importAudioSyncData ? { importAudioSyncData } : {}),
+        ...(options.cueNative !== undefined ? { cueNative: options.cueNative } : {}),
       });
     }
   } catch {
@@ -688,6 +693,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         },
         ...(exportAudioSyncData ? { exportAudioSyncData } : {}),
         ...(importAudioSyncData ? { importAudioSyncData } : {}),
+        ...(options.cueNative !== undefined ? { cueNative: options.cueNative } : {}),
       });
     } catch {
       libraryGovernance = undefined;
@@ -2143,7 +2149,9 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     // U4-1: 复用同一只读 LocalCatalogReader，确保媒体治理更新后所有家庭成员立即可见最新元数据与封面
     const memberLocalCatalog = sharedLocalCatalogReader ?? createReadOnlyLocalCatalogReader(collectionDbPath, governanceStore);
     const mousaDaily35=new MousaDaily35Service({store,getAccountDomain:()=>domain,
+      netease,enableCloudTaste:true,
       localCatalog:memberLocalCatalog,...(acousticIndex?{audioIndex:acousticIndex}:{}),
+      getSemanticInsights:()=>musicAnalysis?.getSemanticInsightLookup(),
       allowDesktopCueSegments:true,...(options.now?{now:options.now}:{})});
     // U1: 网易云作为家庭共用云端曲库，各成员共享主账号的 NetEase 会话，但个人红心/歌单/今日私藏严格按 memberDomain 隔离
     const mobile=options.datasetOwnerEndpoint?createMobileContentRuntime({owner:options.datasetOwnerEndpoint,netease,memberDomain:domain,
@@ -2206,6 +2214,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     performance: performanceTrace,
     noteMobilePlaybackActivity() {
       mobilePlayback.note();
+      backgroundEngines?.notifyYieldStateChanged();
       libraryGovernance?.interruptRecognitionForPlayback();
       audioEngine?.loudnessScanner.abortIfIdleBackfill();
     },

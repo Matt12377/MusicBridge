@@ -22,6 +22,8 @@ export interface Daily35PolicyConfig {
   targetUnheardMin: number;
   maxPerPrimaryArtist: number;
   maxPerAlbum: number;
+  /** 本地优先护栏：严格阶段最多允许多少首纯在线（无本地无损）网易云补齐曲目，保障本地曲库占绝大多数。 */
+  maxNeteaseOnlyCount?: number;
 }
 
 export const DEFAULT_DAILY35_POLICY: Daily35PolicyConfig = {
@@ -43,6 +45,7 @@ export const DEFAULT_DAILY35_POLICY: Daily35PolicyConfig = {
   targetUnheardMin: 25,
   maxPerPrimaryArtist: 2,
   maxPerAlbum: 2,
+  maxNeteaseOnlyCount: 8,
 };
 
 export interface RerankCandidateItem<T> {
@@ -146,7 +149,9 @@ export function selectDaily35WithMMR<T>(input: {
   const coveredClusters = new Set<string>();
   const degradationSet = new Set<string>();
   let familiarCount = 0;
+  let neteaseOnlyCount = 0;
   const maxFamiliar = Math.max(0, policy.targetCount - policy.targetUnheardMin);
+  const maxNeteaseOnly = policy.maxNeteaseOnlyCount ?? 8;
 
   const pickMMRBatch = (
     subset: readonly RerankCandidateItem<T>[],
@@ -156,6 +161,7 @@ export function selectDaily35WithMMR<T>(input: {
       strictCooldown: boolean;
       strictFamiliarity: boolean;
       strictWork: boolean;
+      strictLocalCap?: boolean;
     },
   ): number => {
     let added = 0;
@@ -167,6 +173,7 @@ export function selectDaily35WithMMR<T>(input: {
         if (usedIds.has(cand.recordingId)) continue;
         if (opts.strictWork && cand.workKey && usedWorks.has(cand.workKey)) continue;
         if (opts.strictCooldown && cand.inCooldown) continue;
+        if (opts.strictLocalCap && cand.directLocal === false && neteaseOnlyCount >= maxNeteaseOnly) continue;
         if (opts.strictFamiliarity && cand.familiarity !== 'unheard_in_mousa' && familiarCount >= maxFamiliar) {
           continue;
         }
@@ -208,12 +215,13 @@ export function selectDaily35WithMMR<T>(input: {
       if (best.albumKey) albumCounts.set(best.albumKey, (albumCounts.get(best.albumKey) ?? 0) + 1);
       if (best.clusterId) coveredClusters.add(best.clusterId);
       if (best.familiarity !== 'unheard_in_mousa') familiarCount += 1;
+      if (best.directLocal === false) neteaseOnlyCount += 1;
       added += 1;
     }
     return added;
   };
 
-  const strict = {strictArtistAlbum: true, strictCooldown: true, strictFamiliarity: true, strictWork: true};
+  const strict = {strictArtistAlbum: true, strictCooldown: true, strictFamiliarity: true, strictWork: true, strictLocalCap: true};
   const discoveryPool = pool.filter(c => !['heart_return','repeat','rediscovery'].includes(c.radarKind ?? ''));
   const explorePool = discoveryPool.filter(c => c.trueTier === 'explore');
   const corePool = discoveryPool.filter(c => c.trueTier === 'core');

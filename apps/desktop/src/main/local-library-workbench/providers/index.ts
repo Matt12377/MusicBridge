@@ -1,6 +1,7 @@
 export { LocalProviderError, type LocalProviderErrorCode } from './boundaries.js'
 export { createLocalNameTransport } from './name-transport.js'
-export type { LocalNameBackend, LocalNameConfiguration, LocalNamePrivateContent, LocalNameRequest, LocalNameTransport, LocalNameTransportOptions } from './name-transport.js'
+export type { LocalNameAiHubOptions, LocalNameAiHubReceipt, LocalNameBackend, LocalNameConfiguration, LocalNamePrivateContent, LocalNameRequest, LocalNameTransport, LocalNameTransportOptions } from './name-transport.js'
+export { resolveMousaAiHubPilotConfig, wrapNameSettingsWithAiHubPilot, type MousaAiHubPilotEnv } from './ai-hub-pilot.js'
 export { createLocalArtworkProviders } from './artwork-providers.js'
 export type {
   LocalArtworkProviderCandidate, LocalArtworkProviderSource, LocalArtworkPrivateCandidate, LocalArtworkPrivateSource,

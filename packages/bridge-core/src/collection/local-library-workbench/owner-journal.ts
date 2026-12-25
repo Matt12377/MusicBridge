@@ -905,7 +905,7 @@ function libraryScanFile(value: unknown): value is import('../local-scan-facts.j
       || !(f.technical.bitsPerSample === null || libraryFinite(f.technical.bitsPerSample))
       || !(f.technical.durationSeconds === null || libraryFinite(f.technical.durationSeconds)) || f.technical.evidence !== 'bounded-parser-reported'
       || !isLocalWorkbenchDenseArray(f.coverEvidence,8) || !f.coverEvidence.every(c => isLocalWorkbenchDataRecord(c,['mime','bytes','sha256','evidence'])
-        && ['image/png','image/jpeg'].includes(String(c.mime)) && integer(c.bytes,1,4*1024*1024) && hex(c.sha256) && c.evidence === 'encoded-bytes-magic-and-digest')
+        && ['image/png','image/jpeg','image/webp'].includes(String(c.mime)) && integer(c.bytes,1,4*1024*1024) && hex(c.sha256) && c.evidence === 'encoded-bytes-magic-and-digest')
       || !isLocalWorkbenchDataRecord(f.readEvidence,['bytesRead','readCalls','maxReadBytes','allocationBytes','elapsedMs','wholeAudioHash','wholeAudioDecode'])) return false
     if (['OGG','WAVPACK','APE','MPC'].includes(String(f.technical.container)) && value.parserVersion !== METADATA_PARSER_VERSION
       || ['TTA','TAK','ASF'].includes(String(f.technical.container)) && value.parserVersion !== CUE_HEADER_METADATA_PARSER_VERSION) return false

@@ -107,8 +107,8 @@ void EbuR128Analyzer::updateTruePeak(double sample, std::array<double, 16>& hist
 
 void EbuR128Analyzer::process(const double* left, const double* right, size_t frames) {
   for (size_t i = 0; i < frames; ++i) {
-    const double sL = left[i];
-    const double sR = monoSource_ ? sL : right[i];
+    const double sL = std::isfinite(left[i]) ? left[i] : 0.0;
+    const double sR = monoSource_ ? sL : (std::isfinite(right[i]) ? right[i] : 0.0);
 
     updateTruePeak(sL, tpHistL_, tpPosL_, tpHotL_, maxTruePeak_);
     if (!monoSource_) {
@@ -166,23 +166,32 @@ LoudnessResult EbuR128Analyzer::finalize() const {
     updateTruePeak(0.0, histL, posL, hotL, finalMaxPeak);
     if (!monoSource_) updateTruePeak(0.0, histR, posR, hotR, finalMaxPeak);
   }
-  result.truePeakDbtp = (finalMaxPeak <= 1e-6) ? -120.0 : (20.0 * std::log10(finalMaxPeak));
+  result.truePeakDbtp =
+      (!std::isfinite(finalMaxPeak) || finalMaxPeak <= 1e-6) ? -120.0 : (20.0 * std::log10(finalMaxPeak));
+
+  // BS.1770-4 绝对门限 -70.0 LUFS 对应功率阈值
+  const double absThresholdPower = std::pow(10.0, (-70.0 + 0.691) / 10.0);
 
   if (blockMeanSquares_.empty()) {
-    // Handle very short clips (< 400 ms) with exact frame-weighted power average
+    // 处理短于 400 ms 的片段：静音、极低底噪或非有限值统一钳位至 -70.0 LUFS（绝不产生 -inf / NaN）
     if (totalFrames_ > 0) {
       double weightedEnergy = hopEnergyAccum_;
       for (size_t i = 0; i < subBlocksFilled_; ++i) {
         weightedEnergy += subBlockEnergies_[i] * static_cast<double>(hopFrames_);
       }
       const double power = weightedEnergy / static_cast<double>(totalFrames_);
-      result.integratedLufs = (power <= 1e-12) ? -70.0 : (-0.691 + 10.0 * std::log10(power));
+      if (!std::isfinite(power) || power <= absThresholdPower) {
+        result.integratedLufs = -70.0;
+      } else {
+        result.integratedLufs = std::max(-70.0, -0.691 + 10.0 * std::log10(power));
+      }
+    } else {
+      result.integratedLufs = -70.0;
     }
     return result;
   }
 
   // Step 1: Absolute threshold gate at -70.0 LUFS + compact 0.1 LU block histogram (Audit #15)
-  const double absThresholdPower = std::pow(10.0, (-70.0 + 0.691) / 10.0);
   double sumAbs = 0.0;
   size_t countAbs = 0;
   std::map<int32_t, uint32_t> histBins;
@@ -220,7 +229,9 @@ LoudnessResult EbuR128Analyzer::finalize() const {
     return result;
   }
   const double gatedPower = sumRel / static_cast<double>(countRel);
-  result.integratedLufs = -0.691 + 10.0 * std::log10(gatedPower);
+  result.integratedLufs = (!std::isfinite(gatedPower) || gatedPower <= absThresholdPower)
+                              ? -70.0
+                              : std::max(-70.0, -0.691 + 10.0 * std::log10(gatedPower));
   return result;
 }
 

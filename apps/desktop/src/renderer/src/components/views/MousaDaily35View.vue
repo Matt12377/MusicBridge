@@ -4,6 +4,8 @@ import type {
   MousaDaily35Issue,
   MousaDaily35Item,
   MousaDaily35SlotTier,
+  MousaHeartbeatMode,
+  MousaHeartbeatSessionBatch,
   MousaHeartSourceKind,
   MousaRecordingSourceRef,
   MousaRecordingSummary,
@@ -27,6 +29,11 @@ const props = defineProps<{
   loading: boolean
   error?: string | null
   auditionExcludeMode: boolean
+  localOnly?: boolean
+  heartbeatSession?: MousaHeartbeatSessionBatch | null
+  heartbeatLoading?: boolean
+  heartbeatMode?: MousaHeartbeatMode
+  heartbeatLocalOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -36,6 +43,11 @@ const emit = defineEmits<{
   'open-hearts': []
   'open-netease-daily': []
   'toggle-audition-mode': [enabled: boolean]
+  'toggle-local-only': [enabled: boolean]
+  'start-heartbeat': [recording?: MousaRecordingSummary]
+  'change-heartbeat-mode': [mode: MousaHeartbeatMode]
+  'toggle-heartbeat-local-only': [localOnly: boolean]
+  'stop-heartbeat': []
   visible: [item: MousaDaily35Item]
   play: [request: Daily35PlayRequest]
   'toggle-heart': [item: MousaDaily35Item]
@@ -184,6 +196,13 @@ function isAcousticItem(item: MousaDaily35Item): boolean {
 function channelLabel(ch: string): string {
   switch (ch) {
     case 'personal-return': return '个人重温'
+    case 'netease-daily': return '云端协同推荐'
+    case 'netease-heartbeat': return '心动协同'
+    case 'netease-simi-song': return '歌单高共现'
+    case 'netease-simi-artist': return '相似艺人代表作'
+    case 'netease-simi-playlist': return '同歌单延伸'
+    case 'netease-artist-top': return '艺人代表作'
+    case 'user-playlist-cooccurrence': return '自建歌单共现'
     case 'audio-neighbor': return 'CLAP 声学近邻'
     case 'personal-attribute': return '私人声学属性'
     case 'acoustic-genre': return '声学流派'
@@ -305,7 +324,12 @@ function toggleReason(slotIndex: number): void {
 
       <div class="playlist-detail-copy mousa-daily35-copy">
         <p class="section-kicker">Mousa · {{ props.issue?.recommendationDate ?? '今日' }}</p>
-        <h2 id="mousa-daily35-heading">今日私藏 <span v-if="groups.length > 1" class="mousa-version">2.0</span></h2>
+        <h2 id="mousa-daily35-heading">
+          今日私藏
+          <span v-if="groups.length > 1" class="mousa-version">
+            {{ props.issue?.policyVersion === 'daily35-radar-v3.0' ? '3.0' : '2.0' }}
+          </span>
+        </h2>
 
         <div v-if="props.issue && visibleItems.length" class="mousa-hero-summary" role="status">
           <span v-if="activeGroup.id !== 'all'">{{ activeGroup.label }} · </span>
@@ -373,6 +397,28 @@ function toggleReason(slotIndex: number): void {
           <div class="mousa-secondary-actions">
             <button
               type="button"
+              class="secondary-button mousa-pill-btn mousa-heartbeat-btn"
+              :class="{ 'is-heartbeat-active': Boolean(props.heartbeatSession) }"
+              :disabled="props.heartbeatLoading"
+              title="开启实时心动电台：红心与惊喜动态穿插，本地无损优先"
+              @click="emit('start-heartbeat')"
+            >
+              <i class="bi bi-heart-pulse-fill" aria-hidden="true"></i>
+              {{ props.heartbeatLoading ? '正在编排心动…' : '心动模式' }}
+            </button>
+            <button
+              type="button"
+              class="secondary-button mousa-pill-btn"
+              :class="{ 'is-local-only-on': Boolean(props.localOnly) }"
+              :aria-pressed="Boolean(props.localOnly)"
+              title="切换本地无损优先（含云端补全）或仅播放本地曲库无损原件"
+              @click="emit('toggle-local-only', !props.localOnly)"
+            >
+              <i class="bi bi-hdd-fill" aria-hidden="true"></i>
+              {{ props.localOnly ? '仅本地无损' : '本地优先' }}
+            </button>
+            <button
+              type="button"
               class="secondary-button mousa-pill-btn"
               :class="{ 'is-audition-on': props.auditionExcludeMode }"
               :aria-pressed="props.auditionExcludeMode"
@@ -387,6 +433,32 @@ function toggleReason(slotIndex: number): void {
             </button>
           </div>
         </div>
+      </div>
+    </div>
+
+    <div v-if="props.heartbeatSession" class="mousa-heartbeat-bar" role="status">
+      <div class="mousa-heartbeat-bar-info">
+        <i class="bi bi-heart-pulse-fill mousa-heartbeat-pulse" aria-hidden="true"></i>
+        <strong>心动电台进行中</strong>
+        <span class="mousa-heartbeat-meta">
+          起点《{{ props.heartbeatSession.anchor.recording.title }}》· 本地无损 {{ Math.round(props.heartbeatSession.localMatchRate * 100) }}%
+        </span>
+      </div>
+      <div class="mousa-heartbeat-controls">
+        <div class="mousa-hb-seg" role="group" aria-label="心动探索比例">
+          <button type="button" class="mousa-hb-seg-btn" :class="{ 'is-active': (props.heartbeatMode ?? 'balanced') === 'familiar' }" @click="emit('change-heartbeat-mode', 'familiar')">偏熟悉</button>
+          <button type="button" class="mousa-hb-seg-btn" :class="{ 'is-active': (props.heartbeatMode ?? 'balanced') === 'balanced' }" @click="emit('change-heartbeat-mode', 'balanced')">均衡</button>
+          <button type="button" class="mousa-hb-seg-btn" :class="{ 'is-active': (props.heartbeatMode ?? 'balanced') === 'discovery' }" @click="emit('change-heartbeat-mode', 'discovery')">偏探索</button>
+        </div>
+        <button
+          type="button"
+          class="mousa-hb-toggle"
+          :class="{ 'is-active': Boolean(props.heartbeatLocalOnly) }"
+          @click="emit('toggle-heartbeat-local-only', !props.heartbeatLocalOnly)"
+        >
+          {{ props.heartbeatLocalOnly ? '仅本地无损' : '本地优先' }}
+        </button>
+        <button type="button" class="mousa-hb-exit" title="退出心动模式" @click="emit('stop-heartbeat')">退出</button>
       </div>
     </div>
 
@@ -1142,6 +1214,44 @@ function toggleReason(slotIndex: number): void {
   opacity: 0.68;
   margin-right: 4px;
 }
+
+.mousa-heartbeat-btn.is-heartbeat-active {
+  background: rgba(250, 45, 72, 0.2);
+  border-color: rgba(250, 45, 72, 0.55);
+  color: #ff5670;
+}
+.mousa-pill-btn.is-local-only-on {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(52, 211, 153, 0.14);
+  color: #34d399;
+}
+.mousa-heartbeat-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(250, 45, 72, 0.28);
+  background: rgba(250, 45, 72, 0.08);
+  font-size: 12.5px;
+}
+.mousa-heartbeat-bar-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.mousa-heartbeat-pulse { color: #fa2d48; }
+.mousa-heartbeat-meta { opacity: 0.78; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mousa-heartbeat-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mousa-hb-seg { display: inline-flex; padding: 2px; border-radius: 999px; background: rgba(128, 128, 128, 0.16); }
+.mousa-hb-seg-btn { border: 0; background: transparent; color: inherit; font-size: 11.5px; padding: 3px 9px; border-radius: 999px; cursor: pointer; opacity: 0.72; }
+.mousa-hb-seg-btn.is-active { background: rgba(250, 45, 72, 0.24); color: #ff5c74; opacity: 1; font-weight: 600; }
+.mousa-hb-toggle, .mousa-hb-exit { border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(255, 255, 255, 0.05); color: inherit; font-size: 11.5px; padding: 4px 10px; border-radius: 999px; cursor: pointer; }
+.mousa-hb-toggle.is-active { border-color: rgba(52, 211, 153, 0.55); background: rgba(52, 211, 153, 0.16); color: #34d399; }
 
 @container (max-width: 860px) {
   .mousa-action-divider {

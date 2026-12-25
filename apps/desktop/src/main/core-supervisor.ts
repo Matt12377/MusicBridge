@@ -1103,7 +1103,7 @@ export class CoreSupervisor {
         ? PLAYBACK_REQUEST_TIMEOUT_MS
       : ['libraryGovernance.manualAction', 'libraryGovernance.splitWholeDisc', 'libraryGovernance.buildVirtualCue', 'libraryGovernance.buildSilenceOnlyVirtualCue', 'libraryGovernance.applyVirtualCueSplit', 'libraryGovernance.previewFolderAlign', 'libraryGovernance.applyFolderAlign', 'libraryGovernance.applyFix', 'libraryGovernance.undoBatch', 'libraryGovernance.getHealth', 'libraryGovernance.getGenreFacets', 'libraryGovernance.listTracksByFacet', 'libraryGovernance.exportSnapshot', 'libraryGovernance.importSnapshot', 'libraryGovernance.scanSacdMasters', 'libraryGovernance.batchSetGenreLanguage', 'backgroundEngines.importLocalModelPack'].includes(command)
         ? GOVERNANCE_HEAVY_TIMEOUT_MS
-      : command === 'mousaDaily35.getIssue' || command === 'mousaDaily35.heartsSync'
+      : command === 'mousaDaily35.getIssue' || command === 'mousaDaily35.heartsSync' || command === 'mousaDaily35.heartbeatStart'
         ? DAILY35_NETWORK_TIMEOUT_MS
       : command.startsWith('libraryGovernance.') || command.startsWith('mousaDaily35.') || command.startsWith('mousaHearts.') || command.startsWith('backgroundEngines.') || command.startsWith('smartPlaylist.')
         ? GOVERNANCE_NETWORK_TIMEOUT_MS

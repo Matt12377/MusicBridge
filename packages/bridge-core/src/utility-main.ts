@@ -419,6 +419,7 @@ async function dispatch(
         timeZone: p.timeZone,
         targetClient: p.targetClient ?? 'desktop',
         ...(typeof p.refresh === 'boolean' ? { refresh: p.refresh } : {}),
+        ...(typeof p.localOnly === 'boolean' ? { localOnly: p.localOnly } : {}),
       });
     }
     case 'mousaDaily35.submitFeedback': {
@@ -461,6 +462,42 @@ async function dispatch(
       if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '最近入库服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['mousaDaily35.getRecentLocalAlbums'];
       return runtime.mousaDaily35.getRecentLocalAlbums({ limit: p.limit });
+    }
+    case 'mousaDaily35.heartbeatStart': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '心动模式服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.heartbeatStart'];
+      return runtime.mousaDaily35.heartbeatStart({
+        ...(p.seedRecordingId !== undefined ? { seedRecordingId: p.seedRecordingId } : {}),
+        ...(p.seedLocalTrackId !== undefined ? { seedLocalTrackId: p.seedLocalTrackId } : {}),
+        ...(p.seedNeteaseTrackId !== undefined ? { seedNeteaseTrackId: p.seedNeteaseTrackId } : {}),
+        ...(p.mode !== undefined ? { mode: p.mode } : {}),
+        ...(typeof p.localOnly === 'boolean' ? { localOnly: p.localOnly } : {}),
+        ...(p.batchSize !== undefined ? { batchSize: p.batchSize } : {}),
+        targetClient: p.targetClient ?? 'desktop',
+      });
+    }
+    case 'mousaDaily35.heartbeatNext': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '心动模式服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.heartbeatNext'];
+      return runtime.mousaDaily35.heartbeatNext({
+        sessionId: p.sessionId,
+        ...(p.count !== undefined ? { count: p.count } : {}),
+        ...(p.mode !== undefined ? { mode: p.mode } : {}),
+        ...(typeof p.localOnly === 'boolean' ? { localOnly: p.localOnly } : {}),
+        targetClient: p.targetClient ?? 'desktop',
+      });
+    }
+    case 'mousaDaily35.heartbeatFeedback': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '心动模式服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.heartbeatFeedback'];
+      return runtime.mousaDaily35.heartbeatFeedback({
+        sessionId: p.sessionId,
+        recordingId: p.recordingId,
+        signal: p.signal,
+        ...(p.listenedMs !== undefined ? { listenedMs: p.listenedMs } : {}),
+        ...(p.replacementCount !== undefined ? { replacementCount: p.replacementCount } : {}),
+        targetClient: p.targetClient ?? 'desktop',
+      });
     }
     case 'libraryGovernance.getHealth': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
@@ -1577,7 +1614,8 @@ export async function attachCoreRuntimePort(
           try { captured = observeMobileOwnerLoadTrace('core', 'core.capture', () => boundary.capture()); }
           catch { throw new MobileAuthPersistenceError('not-sent'); }
           if (captured.request.kind === 'playback-activity' || captured.request.kind === 'media-source'
-            || (captured.request.kind === 'catalog' && captured.request.request.operation === 'getTrack')
+            || captured.request.kind === 'catalog' || captured.request.kind === 'catalog-selected'
+            || captured.request.kind === 'artwork'
             || captured.request.kind === 'playback-history' || captured.request.kind === 'playback-save') runtime.noteMobilePlaybackActivity?.();
           result = await catalogTraceAsync('core.owner-await', () => observeMobileOwnerLoadTrace('core', 'core.owner', () => endpoint.mobileMain!(captured.request)));
           const valid = observeMobileOwnerLoadTrace('core', 'core.result', () => !mobileClosing && isMobileOwnerPrivateResult(result, call.request));
@@ -2171,6 +2209,7 @@ export async function runCoreUtilityProcess(
                 authorized: env.MUSIC_BRIDGE_UI_E2E === '1',
                 ...(env.MUSIC_BRIDGE_SYNTHETIC_ACCOUNT_MODE === 'profile-unavailable' || env.MUSIC_BRIDGE_SYNTHETIC_ACCOUNT_MODE === 'expired' ? { accountMode: env.MUSIC_BRIDGE_SYNTHETIC_ACCOUNT_MODE } : {}) })
             : createBridgeRuntime({ ...playbackOptions, onEvent, datasetOwnerEndpoint, localScanReadProfile: 'bulk-v2',
+                ...(localWorkbenchNative !== undefined ? { cueNative: localWorkbenchNative.cue ? { root: localWorkbenchNative.cue.root, manifestSha256: localWorkbenchNative.cue.manifestSha256 } : null } : {}),
                 ...(trustedNetwork?.enableRoonLanMedia === true ? { enableRoonLanMedia: true } : {}),
                 ...(trustedNetwork?.audioEngine !== undefined || env.MUSIC_BRIDGE_MODE !== 'remote-core-development' ? {
                   audioEngine: {

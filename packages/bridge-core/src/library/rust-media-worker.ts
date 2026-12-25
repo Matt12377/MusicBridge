@@ -166,7 +166,7 @@ function checkedMetadata(value: unknown, input: RustMetadataReadInput, budget: M
   let coverTotal = 0;
   if (value['coverEvidence'].length > 8 || input.includeEmbeddedArtwork === false && value['coverEvidence'].length !== 0) throw new RustMediaWorkerError('WORKER_FAILED');
   const covers: MetadataCoverEvidence[] = value['coverEvidence'].map((item: unknown) => {
-    if (!record(item) || !exactKeys(item, ['mime', 'bytes', 'sha256', 'evidence']) || !['image/jpeg', 'image/png'].includes(String(item['mime']))
+    if (!record(item) || !exactKeys(item, ['mime', 'bytes', 'sha256', 'evidence']) || !['image/jpeg', 'image/png', 'image/webp'].includes(String(item['mime']))
       || !safeInteger(item['bytes']) || item['bytes'] < 1 || item['bytes'] > budget.coverBytes
       || (coverTotal += item['bytes']) > budget.coverBytes || typeof item['sha256'] !== 'string' || !/^[a-f0-9]{64}$/u.test(item['sha256'])
       || item['evidence'] !== 'encoded-bytes-magic-and-digest') throw new RustMediaWorkerError('WORKER_FAILED');
@@ -493,10 +493,10 @@ export function createRustMediaWorkerPool(options: RustMediaWorkerPoolOptions = 
         if (!record(value) || !Array.isArray(value['items']) || value['items'].length > 3) throw new RustMediaWorkerError('WORKER_FAILED');
         let total = 0;
         const items = value['items'].map((item: unknown, index: number) => {
-          if (!record(item) || item['pictureIndex'] !== index || !['image/jpeg', 'image/png'].includes(String(item['mime']))) throw new RustMediaWorkerError('WORKER_FAILED');
+          if (!record(item) || item['pictureIndex'] !== index || !['image/jpeg', 'image/png', 'image/webp'].includes(String(item['mime']))) throw new RustMediaWorkerError('WORKER_FAILED');
           const bytes = decodeBytes(item['base64'], IMAGE_BYTES); total += bytes.length;
           if (total > 8 * 1024 * 1024) throw new RustMediaWorkerError('BUDGET_EXCEEDED');
-          return { bytes, pictureIndex: index, mime: item['mime'] as 'image/jpeg' | 'image/png' };
+          return { bytes, pictureIndex: index, mime: item['mime'] as 'image/jpeg' | 'image/png' | 'image/webp' };
         });
         return { items, readEvidence: checkedEvidence(value['readEvidence'], budget), performance: result.performance };
       }, signal);

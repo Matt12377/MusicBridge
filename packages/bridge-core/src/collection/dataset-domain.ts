@@ -305,7 +305,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     confirmed: (id: string) => governanceProjector?.readPrivateLyrics(id, true) ?? null,
   });
   const localTickets = createLocalSourceTickets(collection, options.localSourceEpoch ?? randomUUID(), identity.datasetId, () => { assertOpen(); if (!scanBootReady) throw new Error('本地事实Owner尚未boot。'); }, privateLyrics);
-  const localScan=createLocalScanCoordinator({repository:collection,datasetId:identity.datasetId,assertCurrent:assertDataset,dsdMetadataEnabled:mobilePreparedCache?.qualified === true,cueInputMetadataEnabled:options.localWorkbenchNative?.cue !== null && options.localWorkbenchNative?.cue !== undefined,assertReady:()=>{if(!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE','扫描owner尚未commitBoot。');},
+  const localScan=createLocalScanCoordinator({repository:collection,datasetId:identity.datasetId,assertCurrent:assertDataset,dsdMetadataEnabled:true,cueInputMetadataEnabled:options.localWorkbenchNative?.cue !== null && options.localWorkbenchNative?.cue !== undefined,assertReady:()=>{if(!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE','扫描owner尚未commitBoot。');},
     ...(options.localScanReadProfile ? {localScanReadProfile:options.localScanReadProfile}:{}),
     ...(options.governanceDbPath&&options.collectionDatasetIdentity&&!test&&isProductionIngestOwner(path.dirname(options.governanceDbPath))?
       {readIngestOrder:async scope=>{
@@ -330,6 +330,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       // 单专辑定向入库不覆盖最近一次完整根扫描的完成快照，保留全库 lastSuccess 完整性。
       if(!context?.targeted) completedScanSnapshots.captureCompleted(job.jobId);
       await recoverArtistMetadataAfterScan(job, context?.targeted === true);
+      if(!closing)void collection.localScan.privateWarmDisplayFileParameters();
       if(!test)void startMobileReprepare();
       scheduleLocalArtistsWarm(1500);
     }}:{}),
@@ -411,7 +412,10 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
         artistInteractionQuietUntil = Math.max(artistInteractionQuietUntil, performance.now() + ARTIST_INTERACTION_QUIET_MS);
       }
       catalogBackfillHolds--;
-      if (!catalogBackfillHolds && !closing && !workbenchLife.signal.aborted) artistBackfill?.resume();
+      if (!catalogBackfillHolds && !closing && !workbenchLife.signal.aborted) {
+        const quietDelay = mode === 'background' ? 0 : Math.max(0, Math.ceil(artistInteractionQuietUntil - performance.now()));
+        artistBackfill?.resume(quietDelay);
+      }
     }
   }
   const artistCurrent = () => { assertDataset(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '本地艺人 Owner 尚未 commitBoot。'); };
@@ -522,9 +526,12 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
           };
           const deadline = setTimeout(resume, 45000);
           deadline.unref();
-          void albumRuntime.warmDesktop().then(() => {
-            if (!closing && !resumed) albumRuntime.deferGalleryWriters(60_000);
-          }, () => { scheduleDesktopWarm(3000); }).finally(() => {
+          void Promise.allSettled([
+            albumRuntime.warmDesktop().then(() => {
+              if (!closing && !resumed) albumRuntime.deferGalleryWriters(60_000);
+            }, () => { scheduleDesktopWarm(3000); }),
+            collection.localScan.privateWarmDisplayFileParameters(),
+          ]).finally(() => {
             clearTimeout(deadline);
             desktopWarming = false;
             resume();
@@ -599,9 +606,11 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   const dispatchMobileOwner: typeof mobileOwner.dispatch = async request => {
     const isCatalogRequest = (request.kind === 'catalog' || request.kind === 'catalog-selected')
       && isMobileOwnerPrivateRequest(request) && request.datasetId === identity.datasetId;
-    // 扫描批次变化后直接共享一次准备，避免先用手机请求的整个时限重建过期目录。
-    if (isCatalogRequest && !mobileRepreparePending && localScan.isActive()) void startMobileReprepare();
-    if ((mobileWarmPending || mobileWarmFailed || mobileRepreparePending) && isCatalogRequest) {
+    const isSingleTrackLookup = isCatalogRequest && request.kind === 'catalog' && request.request.operation === 'getTrack';
+    // 扫描批次变化后对目录列表/专辑页共享一次准备；单曲精确点播 (getTrack) 在 SQL Worker 已豁免全库分组预热，
+    // 不应因后台扫描触发重预热或被 503 ARTIST_INDEX_PREPARING 阻断播放。
+    if (isCatalogRequest && !isSingleTrackLookup && !mobileRepreparePending && localScan.isActive()) void startMobileReprepare();
+    if ((mobileWarmPending || mobileWarmFailed || (mobileRepreparePending && !isSingleTrackLookup)) && isCatalogRequest) {
       assertOpen();
       // 顶层与内容服务嵌套目录共用准备状态；致命失败仍交原 BUSY/fatal 路径处理。
       return { kind: 'mobile-error', status: 503,
@@ -609,7 +618,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     }
     const result = await mobileOwner.dispatch(request);
     // 若大库结构尚未针对最新修订预热且单次 10 秒内联读取超时，立即转入无超时后台重预热并返回 PREPARING 供 iOS 自动轮询。
-    if (isCatalogRequest && 'kind' in result && result.kind === 'mobile-error' && result.status === 503 && result.code === 'BUSY'
+    if (isCatalogRequest && !isSingleTrackLookup && 'kind' in result && result.kind === 'mobile-error' && result.status === 503 && result.code === 'BUSY'
       && !closing && albumRuntime.localAlbums.privateMobile.prepare
       && albumRuntime.localAlbums.privateMobile.isPrepared?.() === false) {
       void startMobileReprepare();
@@ -788,8 +797,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
         throw new LocalWorkbenchPlanError('CHANGED','原角色探测目录FD或物理身份已变化。');
     }
     await rootCurrent();current();
-    const accepts = (name:string) => /\.(flac|mp3|m4a|mp4|aac|wav|wave|aif|aiff)$/iu.test(name)
-      || mobilePreparedCache?.qualified === true && /\.(dsf|dff)$/iu.test(name)
+    const accepts = (name:string) => /\.(flac|mp3|m4a|mp4|aac|wav|wave|aif|aiff|dsf|dff)$/iu.test(name)
       || options.localWorkbenchNative?.cue != null && /\.(ogg|oga|opus|wv|ape|tta|mpc|mpp|mp\+|tak)$/iu.test(name);
     if(process.platform==='darwin'){
       if(!directoryStructureBundle)return {choiceId:entry.binding.choiceId,label:entry.root.label,suggestedRole:'catalog',

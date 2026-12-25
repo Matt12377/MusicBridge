@@ -1,6 +1,7 @@
 mod allocation;
 mod formats;
 mod image_job;
+mod legacy_encoding;
 mod metadata;
 mod embedded_lyrics;
 mod protocol;

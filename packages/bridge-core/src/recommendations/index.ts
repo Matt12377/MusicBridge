@@ -9,5 +9,7 @@ export {
   type AudiophileDspProfile,
   type AlbumLabelSiblingHit,
 } from './audio-index.js';
+export * from './cloud-taste.js';
+export * from './heartbeat.js';
 export * from './recommender.js';
 export * from './service.js';

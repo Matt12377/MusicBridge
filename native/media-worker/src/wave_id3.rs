@@ -1,4 +1,4 @@
-use super::{apply_id3_text, id3_text, picture_mime, EncodedPicture, Tags};
+use super::{apply_id3_text, id3_text, normalize_embedded_picture, picture_mime, EncodedPicture, Tags};
 use crate::formats::{be32, syncsafe};
 use crate::protocol::{Failure, RemoteReader, Result};
 
@@ -22,10 +22,13 @@ fn read_picture(reader: &mut RemoteReader<'_>, at: u64, size: usize, tags: &mut 
     if description.len() > 1 { tags.text(&id3_text(&description)?, reader)?; }
     let start = end + step;
     if !tags.admit_picture(size - start, reader, artwork)? { return Ok(()); }
-    let magic = reader.range(at + start as u64, (size - start).min(8))?;
-    if let Some(mime) = picture_mime(&magic) {
+    let magic = reader.range(at + start as u64, (size - start).min(12))?;
+    if picture_mime(&magic).is_some() {
         let bytes = reader.range(at + start as u64, size - start)?;
-        tags.pictures.push(EncodedPicture { bytes, mime });
+        if let Some((mime, trimmed)) = normalize_embedded_picture(&bytes) {
+            let bytes = if trimmed.len() == bytes.len() { bytes } else { trimmed.to_vec() };
+            tags.pictures.push(EncodedPicture { bytes, mime });
+        }
     }
     Ok(())
 }

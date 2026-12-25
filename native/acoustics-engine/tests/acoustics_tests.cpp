@@ -457,6 +457,52 @@ void testCoreAudioInputEnumerationSafe() {
   std::cout << "[PASS] C03 CoreAudio Multi-Channel Input Enumeration (read-only, found " << devices.size() << " input devices)\n";
 }
 
+void testFloat32StreamFormatValidation() {
+  // 合法交错立体声 Float32
+  AudioStreamBasicDescription okInterleaved{};
+  okInterleaved.mSampleRate = 48000.0;
+  okInterleaved.mFormatID = kAudioFormatLinearPCM;
+  okInterleaved.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+  okInterleaved.mBitsPerChannel = 32;
+  okInterleaved.mChannelsPerFrame = 2;
+  okInterleaved.mFramesPerPacket = 1;
+  okInterleaved.mBytesPerFrame = 8;
+  okInterleaved.mBytesPerPacket = 8;
+  require(isNativeFloat32StreamFormat(okInterleaved), "Valid interleaved Float32 must pass");
+
+  // 合法非交错多通道 Float32
+  AudioStreamBasicDescription okPlanar = okInterleaved;
+  okPlanar.mChannelsPerFrame = 8;
+  okPlanar.mFormatFlags |= kAudioFormatFlagIsNonInterleaved;
+  okPlanar.mBytesPerFrame = 4;
+  okPlanar.mBytesPerPacket = 4;
+  require(isNativeFloat32StreamFormat(okPlanar), "Valid non-interleaved Float32 must pass");
+
+  // 整型 32-bit PCM 必须拒绝
+  AudioStreamBasicDescription int32Fmt = okInterleaved;
+  int32Fmt.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+  require(!isNativeFloat32StreamFormat(int32Fmt), "Signed Int32 PCM must be rejected");
+
+  // 整型 24-bit PCM 必须拒绝
+  AudioStreamBasicDescription int24Fmt = int32Fmt;
+  int24Fmt.mBitsPerChannel = 24;
+  int24Fmt.mBytesPerFrame = 6;
+  require(!isNativeFloat32StreamFormat(int24Fmt), "Signed Int24 PCM must be rejected");
+
+  // Float64 必须拒绝
+  AudioStreamBasicDescription f64Fmt = okInterleaved;
+  f64Fmt.mBitsPerChannel = 64;
+  f64Fmt.mBytesPerFrame = 16;
+  require(!isNativeFloat32StreamFormat(f64Fmt), "Float64 PCM must be rejected");
+
+  // 大端序 Float32 必须拒绝
+  AudioStreamBasicDescription beFmt = okInterleaved;
+  beFmt.mFormatFlags |= kAudioFormatFlagIsBigEndian;
+  require(!isNativeFloat32StreamFormat(beFmt), "Big-endian Float32 must be rejected");
+
+  std::cout << "[PASS] CoreAudio Float32 VirtualFormat Validator (accepts native F32 interleaved/planar, rejects Int/F64/BE)\n";
+}
+
 } // namespace
 
 int main() {
@@ -466,6 +512,7 @@ int main() {
   testS04S05FeedbackGuardAndDualChannelRatio();
   testSolverE01E04E07J02L02AndReverificationV01V07();
   testCoreAudioInputEnumerationSafe();
+  testFloat32StreamFormatValidation();
   std::cout << "ALL_NATIVE_ACOUSTICS_ENGINE_TESTS=PASS\n";
   return 0;
 }

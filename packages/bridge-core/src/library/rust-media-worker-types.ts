@@ -19,7 +19,7 @@ export interface RustMediaPerformance { readMs: number; parseMs: number; queueWa
 export type RustMetadataReadResult = MetadataReadResult & { performance?: RustMediaPerformance };
 export interface RustEmbeddedArtworkInput extends RustMediaReadonlyInput { budget?: Partial<MetadataReadBudget> }
 export interface RustEmbeddedArtworkResult {
-  items: { bytes: Uint8Array; pictureIndex: number; mime: 'image/jpeg' | 'image/png' }[];
+  items: { bytes: Uint8Array; pictureIndex: number; mime: 'image/jpeg' | 'image/png' | 'image/webp' }[];
   readEvidence: MetadataReadEvidence;
   performance: RustMediaPerformance;
 }

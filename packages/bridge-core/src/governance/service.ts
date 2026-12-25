@@ -584,6 +584,8 @@ export interface LibraryGovernanceServiceOptions {
   isOnlineAllowed?: (() => boolean) | undefined;
   /** Directory inside Mousa's own app data for controlled-write backups, journal, and pure-DB artwork overrides. */
   sourceWriteControlDir?: string | undefined;
+  /** Optional host-pinned trust anchor for bundled cue-ffmpeg (`null` = fail-closed disabled). */
+  cueNative?: { root: string; manifestSha256: string } | null | undefined;
   /** Optional directory containing `recommendations-index/current.json` + `audio_features.v1.sqlite` for Layer-4 acoustic genre lookup. */
   acousticIndexDir?: string | undefined;
   exportAudioSyncData?: (() => {
@@ -649,6 +651,7 @@ export class LibraryGovernanceService {
   private readonly lyricsResolver: MultiSourceLyricsResolver;
   private readonly isSourceWriteEnabledOverride?: (() => boolean) | undefined;
   private readonly sourceWriteControlDir: string;
+  private readonly cueNative?: { root: string; manifestSha256: string } | null | undefined;
   private readonly exportAudioSyncData?: LibraryGovernanceServiceOptions['exportAudioSyncData'];
   private readonly importAudioSyncData?: LibraryGovernanceServiceOptions['importAudioSyncData'];
 
@@ -817,6 +820,7 @@ export class LibraryGovernanceService {
       (options.collectionDbPath && options.collectionDbPath !== ':memory:'
         ? path.join(path.dirname(path.resolve(options.collectionDbPath)), 'source-writes', 'governance')
         : path.join(os.tmpdir(), 'mousa-governance-controlled-writes'));
+    this.cueNative = options.cueNative;
     this.exportAudioSyncData = options.exportAudioSyncData;
     this.importAudioSyncData = options.importAudioSyncData;
     this.hydrateDirLrcCacheFromStore();
@@ -4520,6 +4524,7 @@ export class LibraryGovernanceService {
       sourceFormat: preview.sourceFormat,
       tracks: preview.tracks,
       signal,
+      ...(this.cueNative !== undefined ? { cueNative: this.cueNative } : {}),
     });
     this.diskAudioCountCache.delete(targetDir);
 
@@ -5042,6 +5047,7 @@ export class LibraryGovernanceService {
       targetDir,
       sourceFormat: actualFormat,
       tracks: plannedTracks,
+      ...(this.cueNative !== undefined ? { cueNative: this.cueNative } : {}),
     });
     this.diskAudioCountCache.delete(targetDir);
 
